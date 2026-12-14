@@ -86,13 +86,19 @@ struct LockableTuple {
 };
 
 /**
+ * @brief Allocate LockableTuple() in the stack, leaving its key to the caller to fill in key data
+ */
+#define LOCKABLE_TUPLE_STACK_RESERVE(name, key_length, tree_id_val)                                   \
+  size_t name##_total_size = sizeof(leanstore::transaction::LockableTuple) + (key_length);            \
+  auto name = reinterpret_cast<leanstore::transaction::LockableTuple *>(::alloca(name##_total_size)); \
+  name->tree_id = (tree_id_val);                                                                      \
+  name->key_len = static_cast<u16>(key_length);
+
+/**
  * @brief Allocate LockableTuple() in the stack
  */
-#define LOCKABLE_TUPLE_STACK(name, key_span, tree_id_val)                                                            \
-  size_t name##_total_size = sizeof(leanstore::transaction::LockableTuple) + (key_span).size();                      \
-  auto name                = reinterpret_cast<leanstore::transaction::LockableTuple *>(::alloca(name##_total_size)); \
-  name->tree_id            = (tree_id_val);                                                                          \
-  name->key_len            = static_cast<u16>((key_span).size());                                                    \
+#define LOCKABLE_TUPLE_STACK(name, key_span, tree_id_val)              \
+  LOCKABLE_TUPLE_STACK_RESERVE(name, (key_span).size(), tree_id_val)   \
   std::memcpy(name->key, (key_span).data(), (key_span).size());
 
 }  // namespace leanstore::transaction

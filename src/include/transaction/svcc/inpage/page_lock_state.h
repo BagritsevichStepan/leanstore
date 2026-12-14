@@ -92,7 +92,9 @@ inline auto PageLockState::Guard::TryLockPage(PageLockParams params, bool holds_
 
 inline auto PageLockState::Guard::UnlockPage(PageLockMode mode, timestamp_t txn_ts,
                                              bool restore_intention_shared) -> std::vector<wid_t> {
-  Ensure(owner_.page_lock_.has_value());
+  if (!owner_.page_lock_) {
+    return {};
+  }
   return owner_.page_lock_->Release(mode, txn_ts, restore_intention_shared);
 }
 

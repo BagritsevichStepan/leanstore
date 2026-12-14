@@ -93,6 +93,52 @@ void BTreeNodeImpl<NodeHeader>::GetSeparatorKey(u8 *out_separator_key, const Sep
               info.len - header.prefix_len);
 }
 
+template <class NodeHeader>
+auto BTreeNodeImpl<NodeHeader>::GetFullKeyOrUpperFenceLength(leng_t pos) -> u32 {
+  if (pos >= header.count) {
+    return header.upper_fence.len;
+  }
+  return static_cast<u32>(header.prefix_len) + slots[pos].key_length;
+}
+
+template <class NodeHeader>
+void BTreeNodeImpl<NodeHeader>::GetFullKeyOrUpperFence(leng_t pos, u32 key_len, u8 *out_key) {
+  if (pos >= header.count) {
+    const auto upper_fence = GetUpperFence();
+    if (upper_fence.size() == key_len) {
+      std::memcpy(out_key, upper_fence.data(), key_len);
+    }
+    return;
+  }
+
+  const leng_t prefix_len = header.prefix_len;
+  const leng_t suffix_len = slots[pos].key_length;
+
+  if (static_cast<u32>(prefix_len) + suffix_len != key_len) {
+    return;
+  }
+
+  std::memcpy(out_key, GetPrefix(), prefix_len);
+  std::memcpy(out_key + prefix_len, GetKey(pos), suffix_len);
+}
+
+template <class NodeHeader>
+auto BTreeNodeImpl<NodeHeader>::IsKeyEqualToUpperFence(leng_t pos) -> bool {
+  if (pos >= header.count) {
+    return false;
+  }
+
+  const leng_t prefix_len = header.prefix_len;
+  const leng_t suffix_len = slots[pos].key_length;
+  const auto upper_fence = GetUpperFence();
+
+  if (upper_fence.size() != static_cast<u32>(prefix_len) + suffix_len) {
+    return false;
+  }
+
+  return std::memcmp(upper_fence.data() + prefix_len, GetKey(pos), suffix_len) == 0;
+}
+
 // -------------------------------------------------------------------------------------
 template <class NodeHeader>
 auto BTreeNodeImpl<NodeHeader>::KeyToString(leng_t slot_id) -> std::string {

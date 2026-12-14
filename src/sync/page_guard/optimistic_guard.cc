@@ -117,10 +117,6 @@ void OptimisticGuard<PageClass>::ValidateOrRestart(bool auto_moved) {
 template <class PageClass>
 void OptimisticGuard<PageClass>::WaitForInPageLock(wid_t worker_id) {
   TM::active_txn.InPageLockManager()->WaitUntilGranted(worker_id);
-
-  /* Slow path: the page changed while waiting, the caller descends again and finds the lock already granted.
-   * Fast path: it did not, the caller takes the granted lock from the table of this page */
-  this->ValidateOrRestart(false);
 }
 
 template class OptimisticGuard<storage::Page>;

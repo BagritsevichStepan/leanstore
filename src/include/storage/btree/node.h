@@ -182,6 +182,9 @@ class alignas(PAGE_SIZE) BTreeNodeImpl : public PageHeader {
   auto GetPayload(leng_t slot_id) -> std::span<u8>;
   auto GetChild(leng_t slot_id) -> pageid_t;
   void GetSeparatorKey(u8 *out_separator_key, const SeparatorInfo &info);
+  auto GetFullKeyOrUpperFenceLength(leng_t pos) -> u32;
+  void GetFullKeyOrUpperFence(leng_t pos, u32 key_len, u8 *out_key);
+  auto IsKeyEqualToUpperFence(leng_t pos) -> bool;
 
   // Hint utilities
   void MakeHint();

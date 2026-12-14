@@ -174,7 +174,7 @@ void BTree::TrySplit(ExclusiveGuard<BTreeNode> &&parent, ExclusiveGuard<BTreeNod
         left_table->MoveLocksAboveInto({sep_key, sep_info.len}, cmp_lambda_, right_locks.GetOrCreateLockTable());
       }
     }
-    
+
     // -------------------------------------------------------------------------------------
     if (IsWalEnabled()) {
       // WAL new node
@@ -321,14 +321,18 @@ auto BTree::InsertIntoLeaf(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<B
   bool found;
   auto pos = node->LowerBound(key, found, cmp_lambda_);
   if (found) {
-    if (IsSvccInPageLock() && !node.TryLockShared(metadata_slotid_, key)) {
+    if (IsSvccInPageLock() && !node.TryLockRead(metadata_slotid_, key, pos, true)) {
       return OpResult::ABORT_TX;
     }
     return OpResult::DUPLICATE;
   }
 
   /* Concurrency control */
-  if ((IsSvccLockTable() || IsSvccInPageLock()) && !node.TryLock(metadata_slotid_, 0UL, {}, key)) {
+  if (IsSvccLockTable() && !node.TryLock(metadata_slotid_, 0UL, {}, key)) {
+    return OpResult::ABORT_TX;
+  }
+
+  if (IsSvccInPageLock() && !node.TryLockInsert(metadata_slotid_, key, pos)) {
     return OpResult::ABORT_TX;
   }
 
@@ -358,10 +362,15 @@ auto BTree::UpdateLeafEntry(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<
   // SVCC
   auto tuple_ts = node->GetTimestamp(slot_id);
   node.ValidateOrRestart(false);
-  if ((IsSvccLockTable() || IsSvccInPageLock()) &&
-      !node.TryLock(metadata_slotid_, tuple_ts, curr_payload, key)) {
+
+  if (IsSvccLockTable() && !node.TryLock(metadata_slotid_, tuple_ts, curr_payload, key)) {
     return OpResult::ABORT_TX;
   }
+
+  if (IsSvccInPageLock() && !node.TryLockUpdate(metadata_slotid_, curr_payload, key)) {
+    return OpResult::ABORT_TX;
+  }
+
   // only lock leaf
   ExclusiveGuard<BTreeNode> node_locked(std::move(node));
   parent.ValidateOrRestart();
@@ -395,9 +404,17 @@ auto BTree::LookUp(std::span<u8> key, const AccessPayloadFunc &read_cb) -> OpRes
   while (true) {
     try {
       OptimisticGuard<BTreeNode> node = FindLeafOptimistic(key);
-      if (!system_ && !node.TryLockShared(metadata_slotid_, key)) { return OpResult::ABORT_TX; }
+
+      if (!IsSvccInPageLock() && !node.TryLockShared(metadata_slotid_, key)) {
+        return OpResult::ABORT_TX;
+      }
+
       bool found;
       leng_t pos = node->LowerBound(key, found, cmp_lambda_);
+
+      if (IsSvccInPageLock() && !node.TryLockRead(metadata_slotid_, key, pos, found)) {
+        return OpResult::ABORT_TX;
+      }
 
       // Own write is always visible regardless of isolation level
       if (IsMvcc() && node.OwnTuple(metadata_slotid_, key)) {
@@ -509,7 +526,7 @@ auto BTree::Remove(std::span<u8> key) -> OpResult {
       auto slot_id = node->LowerBound(key, found, cmp_lambda_);
       // TODO(XXX): Should we return OpResult::ABORT_TX here if an uncommited txn deleted the key?
       if (!found) {
-        if (IsSvccInPageLock() && !node.TryLockShared(metadata_slotid_, key)) {
+        if (IsSvccInPageLock() && !node.TryLockRead(metadata_slotid_, key, slot_id, false)) {
           return OpResult::ABORT_TX;
         }
         return OpResult::NOT_FOUND;
@@ -519,8 +536,12 @@ auto BTree::Remove(std::span<u8> key) -> OpResult {
       auto tuple_ts = node->GetTimestamp(slot_id);
       auto payload  = node->GetPayload(slot_id);
       node.ValidateOrRestart(false);
-      if ((IsSvccLockTable() || IsSvccInPageLock()) &&
-          !node.TryLock(metadata_slotid_, tuple_ts, payload, key)) {
+
+      if (IsSvccLockTable() && !node.TryLock(metadata_slotid_, tuple_ts, payload, key)) {
+        return OpResult::ABORT_TX;
+      }
+
+      if (IsSvccInPageLock() && !node.TryLockDelete(metadata_slotid_, payload, key, slot_id)) {
         return OpResult::ABORT_TX;
       }
 
@@ -597,7 +618,7 @@ auto BTree::Update(std::span<u8> key, std::span<const u8> payload, const AccessP
       bool found;
       auto slot_id = node->LowerBound(key, found, cmp_lambda_);
       if (!found) {
-        if (IsSvccInPageLock() && !node.TryLockShared(metadata_slotid_, key)) {
+        if (IsSvccInPageLock() && !node.TryLockRead(metadata_slotid_, key, slot_id, false)) {
           return OpResult::ABORT_TX;
         }
         return OpResult::NOT_FOUND;
@@ -624,7 +645,7 @@ auto BTree::UpdateInPlace(std::span<u8> key, const ModifyPayloadFunc &func, Fixe
       bool found;
       auto pos = node->LowerBound(key, found, cmp_lambda_);
       if (!found) {
-        if (IsSvccInPageLock() && !node.TryLockShared(metadata_slotid_, key)) {
+        if (IsSvccInPageLock() && !node.TryLockRead(metadata_slotid_, key, pos, false)) {
           return OpResult::ABORT_TX;
         }
         return OpResult::NOT_FOUND;
@@ -634,7 +655,12 @@ auto BTree::UpdateInPlace(std::span<u8> key, const ModifyPayloadFunc &func, Fixe
       auto tuple_ts = node->GetTimestamp(pos);
       auto curr_payload  = node->GetPayload(pos);
       node.ValidateOrRestart(false);
-      if ((IsSvccLockTable() || IsSvccInPageLock()) && !node.TryLock(metadata_slotid_, tuple_ts, curr_payload, key)) {
+
+      if (IsSvccLockTable() && !node.TryLock(metadata_slotid_, tuple_ts, curr_payload, key)) {
+        return OpResult::ABORT_TX;
+      }
+
+      if (IsSvccInPageLock() && !node.TryLockUpdate(metadata_slotid_, curr_payload, key)) {
         return OpResult::ABORT_TX;
       }
 
@@ -671,8 +697,12 @@ auto BTree::UpdateInPlace(std::span<u8> key, const ModifyPayloadFunc &func, Fixe
 auto BTree::AccessRecord(OptimisticGuard<BTreeNode> &node, u64 pos, const AccessRecordFunc &fn) -> OpResult {
   const auto prefix_len = node->header.prefix_len;
   const auto key_length = node->slots[pos].key_length;
-  const u32 full_key_length = prefix_len + key_length;
-  node.ValidateOrRestart(false);
+  const u32 full_key_length = static_cast<u32>(prefix_len) + key_length;
+
+  if (full_key_length > BTreeNode::MAX_RECORD_SIZE) {
+    node.ValidateOrRestart(false);
+    UnreachableCode();
+  }
 
   u8 key[full_key_length];
   std::memcpy(key, node->GetPrefix(), prefix_len);
@@ -680,8 +710,15 @@ auto BTree::AccessRecord(OptimisticGuard<BTreeNode> &node, u64 pos, const Access
   node.ValidateOrRestart(false);
 
   auto key_span = std::span<u8>{key, full_key_length};
+
   // Concurrency Control
-  if (!system_ && !node.TryLockShared(metadata_slotid_, key_span)) { return OpResult::ABORT_TX; }
+  if (IsSvccInPageLock() && !node.TryLockScanRecord(metadata_slotid_, key_span)) {
+    return OpResult::ABORT_TX;
+  }
+
+  if (!IsSvccInPageLock() && !node.TryLockShared(metadata_slotid_, key_span)) {
+    return OpResult::ABORT_TX;
+  }
 
   // Actual scan read
   auto payload = node->GetPayload(pos);
@@ -715,10 +752,22 @@ auto BTree::AccessRecord(OptimisticGuard<BTreeNode> &node, u64 pos, const Access
   return (ret) ? OpResult::OK : OpResult::STOP_SCAN;
 }
 
+auto BTree::LockScanTail(OptimisticGuard<BTreeNode> &node, leng_t pos) -> bool {
+  if (pos > 0 && node->IsKeyEqualToUpperFence(pos - 1)) {
+    node.ValidateOrRestart(false);
+    return true;
+  }
+
+  return node.TryLockScanStop(metadata_slotid_, pos);
+}
+
 auto BTree::ScanAscending(std::span<u8> key, const AccessRecordFunc &fn) -> OpResult {
   while (true) {
     try {
       auto node = FindLeafOptimistic(key);
+
+      if (IsSvccInPageLock() && !node.TryLockScanLeaf()) { return OpResult::ABORT_TX; }
+
       bool unused;
       auto pos = node->LowerBound(key, unused, cmp_lambda_);
       while (true) {
@@ -728,6 +777,8 @@ auto BTree::ScanAscending(std::span<u8> key, const AccessRecordFunc &fn) -> OpRe
           if (op_ret == OpResult::STOP_SCAN) { return OpResult::OK; }
           pos++;
         } else {
+          if (IsSvccInPageLock() && !LockScanTail(node, pos)) { return OpResult::ABORT_TX; }
+
           // The next leaf is found by a descent, not by next_leaf_node: a merge doesn't update the left neighbor
           // of the leaf merged away, which then still points to that dead leaf
           if (node->header.upper_fence.len == 0) {
@@ -736,7 +787,7 @@ auto BTree::ScanAscending(std::span<u8> key, const AccessRecordFunc &fn) -> OpRe
 
           // The smallest key greater than the upper fence (inclusive) is in the next leaf
           auto upper_fence = node->GetUpperFence();
-        
+
           if (upper_fence.size() > BTreeNode::MAX_RECORD_SIZE) {
             node.ValidateOrRestart(false);
             UnreachableCode();
@@ -747,6 +798,7 @@ auto BTree::ScanAscending(std::span<u8> key, const AccessRecordFunc &fn) -> OpRe
           node.ValidateOrRestart(false);
 
           node = FindLeafOptimistic(next_key);
+          if (IsSvccInPageLock() && !node.TryLockScanLeaf()) { return OpResult::ABORT_TX; }
           pos = node->LowerBound(next_key, unused, cmp_lambda_);
         }
       }
@@ -812,7 +864,7 @@ auto BTree::ExtractAscending(std::span<u8> key, const KeyPredicateFunc &matches,
         }
 
         auto upper_fence = node->GetUpperFence();
-        
+
         if (upper_fence.size() > BTreeNode::MAX_RECORD_SIZE) {
           node.ValidateOrRestart(false);
           UnreachableCode();
@@ -879,6 +931,7 @@ auto BTree::ScanDescending(std::span<u8> key, const AccessRecordFunc &fn) -> OpR
   while (true) {
     try {
       auto node = FindLeafOptimistic(key);
+      if (IsSvccInPageLock() && !node.TryLockScanLeaf()) { return OpResult::ABORT_TX; }
       bool found;
       int pos = static_cast<int>(node->LowerBound(key, found, cmp_lambda_));
       // LowerBound search always return the first position whose key >= the search key
@@ -907,6 +960,11 @@ auto BTree::ScanDescending(std::span<u8> key, const AccessRecordFunc &fn) -> OpR
         node.ValidateOrRestart(false);
 
         node = FindLeafOptimistic(prev_key);
+
+        if (IsSvccInPageLock() && (!node.TryLockScanLeaf() || !LockScanTail(node, node->header.count))) {
+          return OpResult::ABORT_TX;
+        }
+
         pos  = node->header.count - 1;
       }
     } catch (const sync::RestartException &) {}
@@ -982,7 +1040,7 @@ auto BTree::ReleaseInPageLock(timestamp_t txn_ts, std::span<const u8> key, pagei
   // so finding the key there means it is ours. Absent => split/merge/eviction moved it away
   auto hint_lock_state = buffer_->BufferFramePage(leaf_hint).lock_state.get();
   Ensure(hint_lock_state != nullptr);
-  
+
   {
     auto guard = hint_lock_state->Lock();
     auto table = guard.IsInMemory() ? guard.GetLockTableIfExists() : nullptr;
