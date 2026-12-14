@@ -1,4 +1,4 @@
-#include "transaction/svcc/inpage/wait_die_lock_state.h"
+#include "transaction/svcc/inpage/lock_state/wait_die_lock_state.h"
 #include "common/exceptions.h"
 
 #include <cstring>
@@ -96,7 +96,7 @@ class ByteReader {
 
 } // namespace
 
-auto WaitDieLockState::TryAcquire(LockParams params, bool holds_shared) -> LockResult {
+auto WaitDieLockState::TryAcquire(LockPolicyParams params, bool holds_shared) -> LockAcquisitionStatus {
   const auto txn_ts = params.txn_ts;
   const auto lock_mode =
     params.exclusive ? (holds_shared ? LockMode::UPGRADE : LockMode::EXCLUSIVE) : LockMode::SHARED;
@@ -104,7 +104,7 @@ auto WaitDieLockState::TryAcquire(LockParams params, bool holds_shared) -> LockR
   if (IsFree()) {
     Ensure(lock_mode != LockMode::UPGRADE);
     TakeOwnership(txn_ts, lock_mode);
-    return LockResult::ACQUIRED;
+    return LockAcquisitionStatus::ACQUIRED;
   }
 
   if (lock_mode == LockMode::UPGRADE) {
@@ -112,21 +112,21 @@ auto WaitDieLockState::TryAcquire(LockParams params, bool holds_shared) -> LockR
   }
   
   if (owners_.Contains(txn_ts)) {
-    return LockResult::ACQUIRED;
+    return LockAcquisitionStatus::ACQUIRED;
   }
   
   if (lock_mode == LockMode::SHARED && owners_mode_ == LockMode::SHARED && waiters_.IsEmpty()) {
     owners_.Insert(OwnerNode{txn_ts});
-    return LockResult::ACQUIRED;
+    return LockAcquisitionStatus::ACQUIRED;
   }
 
   if (txn_ts < GetOldestOwnerTimestamp()) {
     Ensure(!waiters_.Contains(txn_ts));
     waiters_.Insert(WaiterNode{txn_ts, params.worker_id, lock_mode});
-    return LockResult::MUST_WAIT;
+    return LockAcquisitionStatus::MUST_WAIT;
   }
 
-  return LockResult::ABORT;
+  return LockAcquisitionStatus::ABORT;
 }
 
 auto WaitDieLockState::TakeOwnership(timestamp_t txn_ts, LockMode mode) -> void {
@@ -139,20 +139,20 @@ auto WaitDieLockState::GetOldestOwnerTimestamp() const -> timestamp_t {
   return owners_.Front().ts;
 }
 
-auto WaitDieLockState::UpgradeToExclusive(LockParams params) -> LockResult {
+auto WaitDieLockState::UpgradeToExclusive(LockPolicyParams params) -> LockAcquisitionStatus {
   const auto txn_ts = params.txn_ts;
 
   if (txn_ts != owners_.Front().ts) {
-    return LockResult::ABORT;
+    return LockAcquisitionStatus::ABORT;
   }
 
   if (owners_.Size() == 1) {
     owners_mode_ = LockMode::EXCLUSIVE;
-    return LockResult::ACQUIRED;
+    return LockAcquisitionStatus::ACQUIRED;
   }
 
   waiters_.Insert(WaiterNode{txn_ts, params.worker_id, LockMode::UPGRADE});
-  return LockResult::MUST_WAIT;
+  return LockAcquisitionStatus::MUST_WAIT;
 }
 
 auto WaitDieLockState::PromoteWaiters() -> std::vector<wid_t> {

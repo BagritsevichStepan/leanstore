@@ -3,7 +3,7 @@
 #include "storage/btree/node.h"
 #include "storage/page.h"
 #include "sync/page_state.h"
-#include "transaction/svcc/inpage/inpage_lock_manager.h"
+#include "transaction/svcc/inpage/manager/inpage_lock_manager.h"
 
 #include <stdexcept>
 

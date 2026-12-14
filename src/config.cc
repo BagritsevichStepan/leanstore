@@ -63,6 +63,10 @@ DEFINE_string(txn_inpage_lock_policy, "nowait",
               "SVCC in-page only: what a transaction does when it meets a conflicting lock"
               "(nowait: give up at once"
               "; waitdie: wait if older than the holders of the lock, give up otherwise)");
+DEFINE_string(txn_inpage_lock_granularity, "nextkey",
+              "SVCC in-page only: at which granularity a transaction locks"
+              "(nextkey: one lock per key, whose key and gap components are locked separately"
+              "; hierarchical: a lock per leaf page above the key locks, with the IS/IX/S/SIX/X modes)");
 DEFINE_string(txn_default_isolation_level, "ru",
               "The serializable mode used in LeanStore, only support two following modes"
               "(ru: READ_UNCOMMITTED, ser: SERIALIZABLE)");

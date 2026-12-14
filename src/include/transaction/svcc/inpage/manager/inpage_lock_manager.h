@@ -1,0 +1,83 @@
+#pragma once
+
+#include "common/exceptions.h"
+#include "common/typedefs.h"
+#include "transaction/lockable_tuple.h"
+#include "transaction/svcc/inpage/detail/txn_arena.h"
+#include "transaction/svcc/inpage/detail/waiter_workers_slots.h"
+#include "transaction/svcc/inpage/lock_granularity.h"
+#include "transaction/svcc/inpage/page_lock_state.h"
+
+#include "parallel_hashmap/phmap.h"
+
+#include <cstring>
+#include <functional>
+#include <span>
+#include <vector>
+
+namespace leanstore::transaction::svcc::inpage {
+
+/**
+ * @brief SVCC 2PL whose locks live in per-leaf PageLockTables instead of in one global lock table.
+ */
+class InPageLockManager {
+ public:
+  /* Re-installs the pre-image of one write of the transaction */
+  using UndoFn = std::function<void(const LockableTuple *key, std::span<const u8> undo_payload)>;
+  /* Releases one lock of the transaction and returns the workers to wake up */
+  using ReleaseLockFn = std::function<std::vector<wid_t>(timestamp_t txn_ts, const LockableTuple *key,
+                                                         pageid_t page_id, bool exclusive, LockScope scope)>;
+
+  InPageLockManager() = default;
+  virtual ~InPageLockManager() = default;
+
+  InPageLockManager(const InPageLockManager &) = delete;
+  auto operator=(const InPageLockManager &) -> InPageLockManager & = delete;
+
+  virtual auto TryLock(const LockableTuple *key, pageid_t page_id, LockAcquisitionParams params,
+                       std::span<u8> undo_payload, PageLockState::Guard &page_guard) -> LockAcquisitionStatus = 0;
+
+  virtual void ReleaseAllLocks(timestamp_t txn_ts, wid_t worker_id, const UndoFn &undo_cb,
+                               const ReleaseLockFn &release_lock_cb) = 0;
+
+  void WaitUntilGranted(wid_t worker_id);
+
+  virtual auto EmptyLocalSet() -> bool = 0;
+
+ protected:
+  /* Above it, the table of the held locks is freed at the end of a transaction instead of cleared slot by slot */
+  static constexpr size_t MAX_IDLE_CAPACITY = 3000;
+
+  /* Copies tuple into the arena of the running transaction */
+  static auto CopyTuple(const LockableTuple &tuple) -> const LockableTuple *;
+
+  void WakeWaiters(std::span<const wid_t> workers);
+
+  static thread_local inline detail::TxnArena arena;
+
+ private:
+  /* Used for wake up waiting workers. See Wait-Die algorithm. */
+  detail::WaiterWorkersSlots waiter_slots_;
+};
+
+// Implementation
+inline void InPageLockManager::WaitUntilGranted(wid_t worker_id) {
+  waiter_slots_.Wait(worker_id);
+}
+
+inline auto InPageLockManager::CopyTuple(const LockableTuple &tuple) -> const LockableTuple * {
+  auto copy = reinterpret_cast<LockableTuple *>(arena.Allocate(sizeof(LockableTuple) + tuple.key_len,
+                                                               alignof(LockableTuple)));
+  copy->tree_id = tuple.tree_id;
+  copy->key_len = tuple.key_len;
+  std::memcpy(copy->key, tuple.key, tuple.key_len);
+  return copy;
+}
+
+inline void InPageLockManager::WakeWaiters(std::span<const wid_t> workers) {
+  for (auto worker_id : workers) {
+    waiter_slots_.WakeWorker(worker_id);
+  }
+}
+
+}  // namespace leanstore::transaction::svcc::inpage

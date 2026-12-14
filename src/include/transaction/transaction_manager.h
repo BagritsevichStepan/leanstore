@@ -5,7 +5,7 @@
 #include "recovery/log_manager.h"
 #include "transaction/lock_manager_interface.h"
 #include "transaction/mvcc/version_manager.h"
-#include "transaction/svcc/inpage/inpage_lock_manager.h"
+#include "transaction/svcc/inpage/manager/inpage_lock_manager.h"
 #include "transaction/transaction.h"
 
 #include <atomic>

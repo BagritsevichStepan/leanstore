@@ -8,7 +8,7 @@ namespace leanstore::transaction::svcc::inpage {
 /**
  * @brief The result of a lock acquisition attempt.
  */
-enum class LockResult : u8 {
+enum class LockAcquisitionStatus : u8 {
   ACQUIRED,
   ABORT,
   MUST_WAIT,
@@ -22,9 +22,16 @@ inline auto IsNoWait() -> bool {
 }
 
 /**
+ * @brief Returns true if the lock policy is Wait-Die
+ */
+inline auto IsWaitDie() -> bool {
+  return FLAGS_txn_inpage_lock_policy == "waitdie";
+}
+
+/**
  * @brief Lock parameters that are used to acquire a lock
  */
-struct LockParams {
+struct LockPolicyParams {
   wid_t worker_id;
   timestamp_t txn_ts;
   bool exclusive;

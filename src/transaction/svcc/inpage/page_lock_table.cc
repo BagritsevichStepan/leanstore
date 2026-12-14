@@ -9,6 +9,12 @@ namespace leanstore::transaction::svcc::inpage {
 
 namespace {
 
+template <typename LockState>
+inline constexpr bool IS_NEXT_KEY_LOCK_STATE = false;
+
+template <typename LockState>
+inline constexpr bool IS_NEXT_KEY_LOCK_STATE<NextKeyLockState<LockState>> = true;
+
 auto CompareKeys(std::string_view lhs, std::string_view rhs, const ComparisonLambda &cmp) -> int {
   auto ret = cmp.func(lhs.data(), rhs.data(), std::min(lhs.size(), rhs.size()));
   if (ret != 0) {
@@ -22,25 +28,42 @@ auto CompareKeys(std::string_view lhs, std::string_view rhs, const ComparisonLam
   return (lhs.size() < rhs.size()) ? -1 : 1;
 }
 
-} // namespace
+}  // namespace
 
-auto PageLockTable::TryAcquire(std::span<const u8> key, LockParams params, bool holds_shared) -> LockResult {
+auto PageLockTable::TryAcquire(std::span<const u8> key, LockAcquisitionParams params, LockScope upgrade_scope)
+  -> LockAcquisitionResult {
   auto key_view = AsKey(key);
 
   return std::visit(
-    [&](auto &entries) {
+    [&](auto &entries) -> LockAcquisitionResult {
       using LockState = typename std::decay_t<decltype(entries)>::mapped_type;
 
       auto lock = entries.lazy_emplace(key_view, [&](const auto &construct) {
         construct(std::string(key_view), LockState());
       });
 
-      return lock->second.TryAcquire(params, holds_shared);
+      LockAcquisitionResult result;
+
+      if constexpr (IS_NEXT_KEY_LOCK_STATE<LockState>) {
+        result = lock->second.TryAcquire(params, upgrade_scope);
+      } else {
+        /* The lock of the page covers the range, so a key is asked for alone */
+        Ensure(params.scope == LockScope(true, false));
+
+        const auto status = lock->second.TryAcquire(params.policy, upgrade_scope.CoversExactKey());
+        result = {status, LockScope(status == LockAcquisitionStatus::ACQUIRED, false)};
+      }
+
+      if (lock->second.IsFree()) {
+        entries.erase(lock);
+      }
+
+      return result;
     },
     entries_);
 }
 
-auto PageLockTable::TryRelease(std::span<const u8> key, timestamp_t txn_ts, bool exclusive)
+auto PageLockTable::TryRelease(std::span<const u8> key, timestamp_t txn_ts, bool exclusive, LockScope scope)
   -> std::optional<std::vector<wid_t>> {
   auto key_view = AsKey(key);
 
@@ -54,10 +77,12 @@ auto PageLockTable::TryRelease(std::span<const u8> key, timestamp_t txn_ts, bool
       }
 
       std::vector<wid_t> workers_to_wake;
-      if constexpr (std::is_same_v<LockState, NoWaitLockState>) {
-        lock->second.Release(exclusive);
+
+      if constexpr (IS_NEXT_KEY_LOCK_STATE<LockState>) {
+        workers_to_wake = lock->second.Release(scope, txn_ts, exclusive);
       } else {
-        workers_to_wake = lock->second.Release(txn_ts);
+        Ensure(scope == LockScope(true, false));
+        workers_to_wake = lock->second.Release(txn_ts, exclusive);
       }
 
       if (lock->second.IsFree()) {
@@ -69,7 +94,8 @@ auto PageLockTable::TryRelease(std::span<const u8> key, timestamp_t txn_ts, bool
     entries_);
 }
 
-void PageLockTable::MoveLocksAboveInto(std::span<const u8> separator, const ComparisonLambda &cmp, PageLockTable &right) {
+void PageLockTable::MoveLocksAboveInto(std::span<const u8> separator, const ComparisonLambda &cmp,
+                                       PageLockTable &right) {
   auto separator_view = AsKey(separator);
 
   std::visit(

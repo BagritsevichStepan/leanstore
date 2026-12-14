@@ -16,13 +16,15 @@ namespace leanstore::transaction::svcc::inpage::detail {
 template <class Node>
 class TimestampSortedList {
  public:
-  void Insert(Node node);
-  
+  auto Insert(Node node) -> Node &;
+  auto GetOrInsert(Node node) -> Node &;
+
   void PopBack();
   void Remove(timestamp_t ts);
-  
+
   auto Contains(timestamp_t ts) const -> bool;
-  
+  auto Find(timestamp_t ts) -> Node *;
+
   auto Front() const -> const Node &;
   auto Back() const -> const Node &;
 
@@ -31,6 +33,9 @@ class TimestampSortedList {
 
   template <class Fn>
   void ForEach(Fn &&fn) const;
+  
+  template <class Fn>
+  auto FindIf(Fn &&predicate) const -> const Node *;
 
  private:
   static_assert(std::is_trivially_copyable_v<Node>);
@@ -45,28 +50,57 @@ class TimestampSortedList {
 
 // Implementation
 template <class Node>
-void TimestampSortedList<Node>::Insert(Node node) {
+auto TimestampSortedList<Node>::Insert(Node node) -> Node & {
   Ensure(node.ts != 0);
 
   if (IsEmpty()) {
     head_ = std::move(node);
-    return;
+    return head_;
   }
 
   if (node.ts < head_.ts) {
     tail_.insert(tail_.begin(), std::move(head_));
     head_ = std::move(node);
-    return;
+    return head_;
   }
 
   if (tail_.empty() || node.ts > tail_.back().ts) {
     tail_.push_back(std::move(node));
-    return;
+    return tail_.back();
   }
 
   const auto it = std::upper_bound(tail_.begin(), tail_.end(), node,
                              [](const Node &lhs, const Node &rhs) { return lhs.ts < rhs.ts; });
-  tail_.insert(it, std::move(node));
+  return *tail_.insert(it, std::move(node));
+}
+
+template <class Node>
+auto TimestampSortedList<Node>::GetOrInsert(Node node) -> Node & {
+  Ensure(node.ts != 0);
+
+  if (IsEmpty()) {
+    head_ = std::move(node);
+    return head_;
+  }
+
+  if (node.ts == head_.ts) {
+    return head_;
+  }
+
+  if (node.ts < head_.ts) {
+    tail_.insert(tail_.begin(), std::move(head_));
+    head_ = std::move(node);
+    return head_;
+  }
+
+  const auto it = std::lower_bound(tail_.begin(), tail_.end(), node.ts,
+                                   [](const Node &lhs, timestamp_t ts) { return lhs.ts < ts; });
+
+  if (it != tail_.end() && it->ts == node.ts) {
+    return *it;
+  }
+
+  return *tail_.insert(it, std::move(node));
 }
 
 template <class Node>
@@ -129,6 +163,21 @@ auto TimestampSortedList<Node>::Contains(timestamp_t ts) const -> bool {
 }
 
 template <class Node>
+auto TimestampSortedList<Node>::Find(timestamp_t ts) -> Node * {
+  if (IsEmpty()) {
+    return nullptr;
+  }
+
+  if (head_.ts == ts) {
+    return &head_;
+  }
+
+  const auto it = std::lower_bound(tail_.begin(), tail_.end(), ts,
+                                   [](const Node &node, timestamp_t ts) { return node.ts < ts; });
+  return (it != tail_.end() && it->ts == ts) ? &*it : nullptr;
+}
+
+template <class Node>
 void TimestampSortedList<Node>::PopBack() {
   Ensure(!IsEmpty());
 
@@ -149,6 +198,26 @@ auto TimestampSortedList<Node>::Back() const -> const Node & {
   }
 
   return tail_.back();
+}
+
+template <class Node>
+template <class Fn>
+auto TimestampSortedList<Node>::FindIf(Fn &&predicate) const -> const Node * {
+  if (IsEmpty()) {
+    return nullptr;
+  }
+
+  if (predicate(head_)) {
+    return &head_;
+  }
+
+  for (const auto &node : tail_) {
+    if (predicate(node)) {
+      return &node;
+    }
+  }
+
+  return nullptr;
 }
 
 template <class Node>

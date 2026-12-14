@@ -8,7 +8,11 @@
 #include "recovery/log_entry.h"
 #include "storage/btree/tree.h"
 #include "transaction/mvcc/lock_manager.h"
-#include "transaction/svcc/inpage/inpage_lock_manager.h"
+#include "transaction/svcc/inpage/lock_granularity.h"
+#include "transaction/svcc/inpage/lock_policy.h"
+#include "transaction/svcc/inpage/manager/hierarchical_lock_manager.h"
+#include "transaction/svcc/inpage/manager/inpage_lock_manager.h"
+#include "transaction/svcc/inpage/manager/next_key_lock_manager.h"
 #include "transaction/svcc/lock_manager.h"
 
 #include "share_headers/time.h"
@@ -62,7 +66,15 @@ TransactionManager::TransactionManager(buffer::BufferManager *buffer_manager, Lo
     lock_manager_          = std::make_unique<svcc::LockManager>();
     background_version_gc_ = std::thread();
   } else {
-    inpage_lock_manager_   = std::make_unique<svcc::inpage::InPageLockManager>();
+    Ensure(((svcc::inpage::IsNextKeyLocking() || svcc::inpage::IsHierarchicalLocking())
+            && (svcc::inpage::IsNoWait() || svcc::inpage::IsWaitDie())));
+    
+    if (svcc::inpage::IsNextKeyLocking()) {
+      inpage_lock_manager_ = std::make_unique<svcc::inpage::NextKeyLockManager>();
+    } else {
+      inpage_lock_manager_ = std::make_unique<svcc::inpage::HierarchicalLockManager>();
+    }
+    
     background_version_gc_ = std::thread();
   }
 };

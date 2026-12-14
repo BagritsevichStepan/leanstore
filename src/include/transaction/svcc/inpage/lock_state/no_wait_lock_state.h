@@ -16,8 +16,8 @@ namespace leanstore::transaction::svcc::inpage {
 class NoWaitLockState {
  public:
   /* holds_shared: an upgrade of the caller's own shared lock to an exclusive one */
-  auto TryAcquire(LockParams params, bool holds_shared) -> LockResult;
-  void Release(bool exclusive);
+  auto TryAcquire(LockPolicyParams params, bool holds_shared) -> LockAcquisitionStatus;
+  auto Release(timestamp_t txn_ts, bool exclusive) -> std::vector<wid_t>;
   auto IsFree() const -> bool;
 
   auto ToRawBytes() const -> std::vector<u8>;
@@ -43,21 +43,22 @@ class NoWaitLockState {
 };
 
 // Implementation
-inline auto NoWaitLockState::TryAcquire(LockParams params, bool holds_shared) -> LockResult {
+inline auto NoWaitLockState::TryAcquire(LockPolicyParams params, bool holds_shared) -> LockAcquisitionStatus {
   const auto owner_id = GetOwnerId(params.worker_id);
   const bool acquired = params.exclusive ? TryAcquireExclusive(owner_id, holds_shared) : TryAcquireShared(owner_id);
-  return acquired ? LockResult::ACQUIRED : LockResult::ABORT;
+  return acquired ? LockAcquisitionStatus::ACQUIRED : LockAcquisitionStatus::ABORT;
 }
 
-inline void NoWaitLockState::Release(bool exclusive) {
+inline auto NoWaitLockState::Release([[maybe_unused]] timestamp_t txn_ts, bool exclusive) -> std::vector<wid_t> {
   if (exclusive) {
     Ensure(IsOwnedExclusively());
     word_ &= SHARED_COUNT_MASK;
-    return;
+  } else {
+    Ensure(GetSharedCount() > 0);
+    word_--;
   }
 
-  Ensure(GetSharedCount() > 0);
-  word_--;
+  return {};
 }
 
 inline auto NoWaitLockState::IsFree() const -> bool {

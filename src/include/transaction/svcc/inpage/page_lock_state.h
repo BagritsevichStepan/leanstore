@@ -4,9 +4,14 @@
 #include "common/typedefs.h"
 #include "sync/hybrid_guard.h"
 #include "sync/hybrid_latch.h"
+#include "transaction/svcc/inpage/page_lock/hierarchical_lock.h"
+#include "transaction/svcc/inpage/page_lock/page_lock_mode.h"
 #include "transaction/svcc/inpage/page_lock_table.h"
 
 #include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
 
 namespace leanstore::transaction::svcc::inpage {
 
@@ -27,53 +32,42 @@ class PageLockState {
    public:
     explicit Guard(PageLockState &owner);
 
-    auto GetState() const -> State;
     auto IsInMemory() const -> bool;
     auto IsEvictedWithLocks() const -> bool;
 
-    /* Returns the lock table, which must exist */
-    auto GetLockTable() -> PageLockTable &;
-    /* Returns the lock table, created if the page has none yet */
-    auto GetOrCreateLockTable() -> PageLockTable &;
-    /* Returns the lock table, nullptr if the page has none */
-    auto GetLockTableIfExists() -> PageLockTable *;
-    
+    auto TryLockPage(PageLockParams params,
+                     bool holds_intention_shared = false) -> std::pair<LockAcquisitionStatus, PageLockTable *>;
 
-    void Retire();
+    auto UnlockPage(PageLockMode mode, timestamp_t txn_ts,
+                    bool restore_intention_shared = false) -> std::vector<wid_t>;
+
+    auto GetLockTableIfExists() -> PageLockTable *;
 
    private:
     PageLockState &owner_;
     sync::HybridGuard guard_;
   };
 
-  PageLockState() = default;
+  PageLockState();
 
   PageLockState(const PageLockState &) = delete;
   auto operator=(const PageLockState &) -> PageLockState & = delete;
 
   auto Lock() -> Guard;
 
-  /* IN_MEMORY -> EVICTED(_WITH_LOCKS): spill() moves the locks (if any) out of the table, the table is deleted */
-  template <typename SpillFn>
-  void Evict(SpillFn &&spill);
-
-  /* EVICTED(_WITH_LOCKS) -> IN_MEMORY: restore() fills a new table with the locks moved out by Evict(), if any */
-  template <typename RestoreFn>
-  void Restore(RestoreFn &&restore);
-
  private:
+  auto GetOrCreateLockTable() -> PageLockTable &;
+
   sync::HybridLatch latch_;
+
   State state_ = State::IN_MEMORY;
   std::unique_ptr<PageLockTable> table_;
+  std::optional<HierarchicalLock> page_lock_;
 };
 
 // Implementation
 inline PageLockState::Guard::Guard(PageLockState &owner)
     : owner_(owner), guard_(&owner.latch_, sync::GuardMode::EXCLUSIVE) {}
-
-inline auto PageLockState::Guard::GetState() const -> State {
-  return owner_.state_;
-}
 
 inline auto PageLockState::Guard::IsInMemory() const -> bool {
   return owner_.state_ == State::IN_MEMORY;
@@ -83,73 +77,44 @@ inline auto PageLockState::Guard::IsEvictedWithLocks() const -> bool {
   return owner_.state_ == State::EVICTED_WITH_LOCKS;
 }
 
-inline auto PageLockState::Guard::GetOrCreateLockTable() -> PageLockTable & {
-  Ensure(IsInMemory());
-
-  if (owner_.table_ == nullptr) {
-    owner_.table_ = std::make_unique<PageLockTable>();
+inline auto PageLockState::Guard::TryLockPage(PageLockParams params, bool holds_intention_shared)
+  -> std::pair<LockAcquisitionStatus, PageLockTable *> {
+  if (!owner_.page_lock_) {
+    return {LockAcquisitionStatus::ACQUIRED, &owner_.GetOrCreateLockTable()};
   }
 
-  return *owner_.table_;
+  const auto status = owner_.page_lock_->TryAcquire(params, holds_intention_shared);
+  if (status != LockAcquisitionStatus::ACQUIRED || !IsIntentionMode(params.wanted_lock_mode)) {
+    return {status, nullptr};
+  }
+  return {status, &owner_.GetOrCreateLockTable()};
+}
+
+inline auto PageLockState::Guard::UnlockPage(PageLockMode mode, timestamp_t txn_ts,
+                                             bool restore_intention_shared) -> std::vector<wid_t> {
+  Ensure(owner_.page_lock_.has_value());
+  return owner_.page_lock_->Release(mode, txn_ts, restore_intention_shared);
 }
 
 inline auto PageLockState::Guard::GetLockTableIfExists() -> PageLockTable * {
-  Ensure(IsInMemory());
-  return owner_.table_.get();
+  return static_cast<PageLockTable *>(owner_.table_.get());
 }
 
-inline auto PageLockState::Guard::GetLockTable() -> PageLockTable & {
-  auto table = GetLockTableIfExists();
-  Ensure(table != nullptr);
-  return *table;
+inline auto PageLockState::GetOrCreateLockTable() -> PageLockTable & {
+  if (!table_) {
+    table_ = std::make_unique<PageLockTable>(!page_lock_.has_value());
+  }
+  return *static_cast<PageLockTable *>(table_.get());
 }
 
-inline void PageLockState::Guard::Retire() {
-  Ensure(IsInMemory());
-  owner_.table_.reset();
-  owner_.state_ = State::RETIRED;
+inline PageLockState::PageLockState() {
+  if (IsHierarchicalLocking()) {
+    page_lock_ = HierarchicalLock();
+  }
 }
 
 inline auto PageLockState::Lock() -> Guard {
   return Guard(*this);
-}
-
-template <typename SpillFn>
-void PageLockState::Evict(SpillFn &&spill) {
-  sync::HybridGuard guard(&latch_, sync::GuardMode::EXCLUSIVE);
-  
-  if (state_ == State::RETIRED) {
-    return;
-  }
-
-  Ensure(state_ == State::IN_MEMORY);
-
-  if (table_ != nullptr && !table_->IsEmpty()) {
-    spill(*table_);
-    state_ = State::EVICTED_WITH_LOCKS;
-  } else {
-    state_ = State::EVICTED;
-  }
-
-  table_.reset();
-}
-
-template <typename RestoreFn>
-void PageLockState::Restore(RestoreFn &&restore) {
-  sync::HybridGuard guard(&latch_, sync::GuardMode::EXCLUSIVE);
-  
-  if (state_ == State::RETIRED) {
-    return;
-  }
-
-  Ensure(state_ == State::EVICTED || state_ == State::EVICTED_WITH_LOCKS);
-
-  if (state_ == State::EVICTED_WITH_LOCKS) {
-    table_ = std::make_unique<PageLockTable>();
-    restore(*table_);
-  }
-
-  state_ = State::IN_MEMORY;
 }
 
 }  // namespace leanstore::transaction::svcc::inpage

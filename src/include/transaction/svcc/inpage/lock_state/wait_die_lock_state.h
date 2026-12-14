@@ -34,8 +34,8 @@ struct WaiterNode {
 class WaitDieLockState {
  public:
   /* holds_shared: an upgrade of the caller's own shared lock to an exclusive one */
-  auto TryAcquire(LockParams params, bool holds_shared) -> LockResult;
-  auto Release(timestamp_t txn_ts) -> std::vector<wid_t>;
+  auto TryAcquire(LockPolicyParams params, bool holds_shared) -> LockAcquisitionStatus;
+  auto Release(timestamp_t txn_ts, bool exclusive) -> std::vector<wid_t>;
   auto IsFree() const -> bool;
 
   auto ToRawBytes() const -> std::vector<u8>;
@@ -44,7 +44,7 @@ class WaitDieLockState {
  private:
   auto TakeOwnership(timestamp_t txn_ts, LockMode mode) -> void;
   auto GetOldestOwnerTimestamp() const -> timestamp_t;
-  auto UpgradeToExclusive(LockParams params) -> LockResult;
+  auto UpgradeToExclusive(LockPolicyParams params) -> LockAcquisitionStatus;
   auto PromoteWaiters() -> std::vector<wid_t>;
 
   LockMode owners_mode_{LockMode::NONE};
@@ -53,7 +53,7 @@ class WaitDieLockState {
 };
 
 // Implementation
-inline auto WaitDieLockState::Release(timestamp_t txn_ts) -> std::vector<wid_t> {
+inline auto WaitDieLockState::Release(timestamp_t txn_ts, [[maybe_unused]] bool exclusive) -> std::vector<wid_t> {
   owners_.Remove(txn_ts);
 
   if (owners_.IsEmpty()) {
