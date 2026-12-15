@@ -55,7 +55,7 @@ class PageGuard {
   auto TryLockUpdate(leng_t tree_id, std::span<u8> undo_payload, std::span<u8> key) -> bool;
   auto TryLockDelete(leng_t tree_id, std::span<u8> undo_payload, std::span<u8> key, leng_t pos) -> bool;
 
-  auto TryLockScanLeaf() -> bool;
+  auto TryLockScanLeaf(leng_t tree_id) -> bool;
   auto TryLockScanRecord(leng_t tree_id, std::span<u8> key) -> bool;
   auto TryLockScanStop(leng_t tree_id, leng_t pos) -> bool;
 

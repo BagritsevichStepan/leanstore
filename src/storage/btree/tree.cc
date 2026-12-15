@@ -766,7 +766,7 @@ auto BTree::ScanAscending(std::span<u8> key, const AccessRecordFunc &fn) -> OpRe
     try {
       auto node = FindLeafOptimistic(key);
 
-      if (IsSvccInPageLock() && !node.TryLockScanLeaf()) { return OpResult::ABORT_TX; }
+      if (IsSvccInPageLock() && !node.TryLockScanLeaf(metadata_slotid_)) { return OpResult::ABORT_TX; }
 
       bool unused;
       auto pos = node->LowerBound(key, unused, cmp_lambda_);
@@ -798,7 +798,7 @@ auto BTree::ScanAscending(std::span<u8> key, const AccessRecordFunc &fn) -> OpRe
           node.ValidateOrRestart(false);
 
           node = FindLeafOptimistic(next_key);
-          if (IsSvccInPageLock() && !node.TryLockScanLeaf()) { return OpResult::ABORT_TX; }
+          if (IsSvccInPageLock() && !node.TryLockScanLeaf(metadata_slotid_)) { return OpResult::ABORT_TX; }
           pos = node->LowerBound(next_key, unused, cmp_lambda_);
         }
       }
@@ -931,7 +931,7 @@ auto BTree::ScanDescending(std::span<u8> key, const AccessRecordFunc &fn) -> OpR
   while (true) {
     try {
       auto node = FindLeafOptimistic(key);
-      if (IsSvccInPageLock() && !node.TryLockScanLeaf()) { return OpResult::ABORT_TX; }
+      if (IsSvccInPageLock() && !node.TryLockScanLeaf(metadata_slotid_)) { return OpResult::ABORT_TX; }
       bool found;
       int pos = static_cast<int>(node->LowerBound(key, found, cmp_lambda_));
       // LowerBound search always return the first position whose key >= the search key
@@ -961,7 +961,8 @@ auto BTree::ScanDescending(std::span<u8> key, const AccessRecordFunc &fn) -> OpR
 
         node = FindLeafOptimistic(prev_key);
 
-        if (IsSvccInPageLock() && (!node.TryLockScanLeaf() || !LockScanTail(node, node->header.count))) {
+        if (IsSvccInPageLock() &&
+            (!node.TryLockScanLeaf(metadata_slotid_) || !LockScanTail(node, node->header.count))) {
           return OpResult::ABORT_TX;
         }
 

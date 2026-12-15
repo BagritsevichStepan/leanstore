@@ -20,6 +20,7 @@ namespace leanstore::sync {
 using transaction::IsSvccInPageLock;
 using transaction::IsolationLevel;
 using transaction::LockableTuple;
+using transaction::svcc::inpage::IsHierarchicalLocking;
 using transaction::svcc::inpage::LockAcquisitionParams;
 using transaction::svcc::inpage::LockAcquisitionStatus;
 using transaction::svcc::inpage::LockPolicyParams;
@@ -191,7 +192,7 @@ auto PageGuard<PageClass>::TryLockRead(leng_t tree_id, std::span<u8> key, leng_t
     return true;
   }
 
-  if (found) {
+  if (IsHierarchicalLocking() || found) {
     LOCKABLE_TUPLE_STACK(lockable, key, tree_id);
     return LockInPage({{lockable, LockScope(true, false)}}, {}, false);
   }
@@ -209,6 +210,11 @@ auto PageGuard<PageClass>::TryLockInsert(leng_t tree_id, std::span<u8> key, leng
   }
 
   LOCKABLE_TUPLE_STACK(lockable, key, tree_id);
+
+  if (IsHierarchicalLocking()) {
+    return LockInPage({{lockable, LockScope(true, false)}}, {}, true);
+  }
+
   return LockGapOwnerInPage(tree_id, pos, lockable, {}, true);
 }
 
@@ -236,13 +242,25 @@ auto PageGuard<PageClass>::TryLockDelete(leng_t tree_id, std::span<u8> undo_payl
   }
 
   LOCKABLE_TUPLE_STACK(lockable, key, tree_id);
+
+  if (IsHierarchicalLocking()) {
+    return LockInPage({{lockable, LockScope(true, false)}}, undo_payload, true);
+  }
+
   return LockGapOwnerInPage(tree_id, pos + 1, lockable, undo_payload, true);
 }
 
 template <class PageClass>
-auto PageGuard<PageClass>::TryLockScanLeaf() -> bool {
-  Ensure(TM::active_txn.IsRunning() && IsSvccInPageLock());
-  return true;
+auto PageGuard<PageClass>::TryLockScanLeaf(leng_t tree_id) -> bool {
+  auto &txn = TM::active_txn;
+  Ensure(txn.IsRunning() && IsSvccInPageLock());
+
+  if (!IsHierarchicalLocking() || txn.iso_level < IsolationLevel::SNAPSHOT_ISOLATION) {
+    return true;
+  }
+
+  LOCKABLE_TUPLE_STACK_RESERVE(lockable, 0, tree_id);
+  return LockInPage({{lockable, LockScope(false, true)}}, {}, false);
 }
 
 template <class PageClass>
@@ -250,7 +268,7 @@ auto PageGuard<PageClass>::TryLockScanRecord(leng_t tree_id, std::span<u8> key) 
   auto &txn = TM::active_txn;
   Ensure(txn.IsRunning() && IsSvccInPageLock());
 
-  if (txn.iso_level < IsolationLevel::SNAPSHOT_ISOLATION) {
+  if (IsHierarchicalLocking() || txn.iso_level < IsolationLevel::SNAPSHOT_ISOLATION) {
     return true;
   }
 
@@ -263,7 +281,7 @@ auto PageGuard<PageClass>::TryLockScanStop(leng_t tree_id, leng_t pos) -> bool {
   auto &txn = TM::active_txn;
   Ensure(txn.IsRunning() && IsSvccInPageLock());
 
-  if (txn.iso_level < IsolationLevel::SNAPSHOT_ISOLATION) {
+  if (IsHierarchicalLocking() || txn.iso_level < IsolationLevel::SNAPSHOT_ISOLATION) {
     return true;
   }
 
