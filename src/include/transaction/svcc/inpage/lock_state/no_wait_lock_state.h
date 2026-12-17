@@ -19,6 +19,7 @@ class NoWaitLockState {
   auto TryAcquire(LockPolicyParams params, bool holds_shared) -> LockAcquisitionStatus;
   auto Release(timestamp_t txn_ts, bool exclusive) -> std::vector<wid_t>;
   auto IsFree() const -> bool;
+  auto IsRangeLockFree() const -> bool;
 
   auto ToRawBytes() const -> std::vector<u8>;
   static auto FromRawBytes(std::span<const u8> payload) -> NoWaitLockState;
@@ -63,6 +64,10 @@ inline auto NoWaitLockState::Release([[maybe_unused]] timestamp_t txn_ts, bool e
 
 inline auto NoWaitLockState::IsFree() const -> bool {
   return word_ == 0;
+}
+
+inline auto NoWaitLockState::IsRangeLockFree() const -> bool {
+  return true;
 }
 
 inline auto NoWaitLockState::TryAcquireShared(u16 owner_id) -> bool {

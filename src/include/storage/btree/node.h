@@ -210,6 +210,7 @@ class alignas(PAGE_SIZE) BTreeNodeImpl : public PageHeader {
 
   // Split/Merge utilities
   auto FindSeparator(const ComparisonLambda &cmp) -> SeparatorInfo;
+  auto GetFullSeparator(leng_t slot) -> SeparatorInfo;
   void InsertSeparator(std::span<u8> separator, pageid_t left_pid, pageid_t right_pid, const ComparisonLambda &cmp);
   void SplitNode(BTreeNodeImpl *parent, BTreeNodeImpl *node_right, pageid_t left_pid, pageid_t right_pid,
                  leng_t separator_slot, std::span<u8> sep_key, const ComparisonLambda &cmp);

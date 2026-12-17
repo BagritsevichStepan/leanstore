@@ -87,6 +87,12 @@ auto BTreeNodeImpl<NodeHeader>::CommonPrefix(leng_t lhs_slot, leng_t rhs_slot) -
 }
 
 template <class NodeHeader>
+auto BTreeNodeImpl<NodeHeader>::GetFullSeparator(leng_t slot) -> SeparatorInfo {
+  assert(slot < header.count);
+  return SeparatorInfo{static_cast<leng_t>(header.prefix_len + slots[slot].key_length), slot, false};
+}
+
+template <class NodeHeader>
 void BTreeNodeImpl<NodeHeader>::GetSeparatorKey(u8 *out_separator_key, const SeparatorInfo &info) {
   std::memcpy(out_separator_key, GetPrefix(), header.prefix_len);
   std::memcpy(out_separator_key + header.prefix_len, GetKey(info.slot + static_cast<u8>(info.is_truncated)),

@@ -37,12 +37,10 @@ auto NextKeyLockManager::TryLock(const LockableTuple *key, pageid_t page_id, Loc
     return LockAcquisitionStatus::ACQUIRED;
   }
 
-  PageLockTable *lock_table =
-    page_guard.TryLockPage({PageLockMode::NONE, params.policy.worker_id, params.policy.txn_ts}).second;
-  Ensure(lock_table != nullptr);
+  auto &lock_table = page_guard.GetOrCreateLockTable();
 
   const auto result =
-    lock_table->TryAcquire({key->key, key->key_len}, {params.policy, wanted_lock_scope}, upgrade_lock_scope);
+    lock_table.TryAcquire({key->key, key->key_len}, {params.policy, wanted_lock_scope}, upgrade_lock_scope);
 
   if (result.scope.IsEmpty()) {
     return result.status;
