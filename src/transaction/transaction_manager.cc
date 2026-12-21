@@ -38,10 +38,16 @@ auto ReleaseInPageLock(const LockableTuple *tuple, pageid_t leaf_hint,
 /* Undo a write: re-install the previous payload, or remove the key if it did not exist */
 void UndoWrite(const LockableTuple *tuple, std::span<const u8> payload) {
   auto index = reinterpret_cast<storage::BTree *>(catalog[tuple->tree_id]);
-  [[maybe_unused]] auto ret = (payload.empty())
-                                ? index->Remove({const_cast<u8 *>(tuple->key), tuple->key_len})
-                                : index->Upsert({const_cast<u8 *>(tuple->key), tuple->key_len}, payload);
-  assert(ret == OpResult::OK);
+  const std::span<u8> key{const_cast<u8 *>(tuple->key), tuple->key_len};
+
+  if (payload.empty()) {
+    [[maybe_unused]] const auto result = index->Remove(key, true);
+    Ensure(result == OpResult::OK || (FLAGS_txn_lock_inpage && result == OpResult::NOT_FOUND));
+    return;
+  }
+
+  [[maybe_unused]] const auto result = index->Upsert(key, payload, true);
+  Ensure(result == OpResult::OK);
 }
 
 } // namespace
@@ -68,13 +74,13 @@ TransactionManager::TransactionManager(buffer::BufferManager *buffer_manager, Lo
   } else {
     Ensure(((svcc::inpage::IsNextKeyLocking() || svcc::inpage::IsHierarchicalLocking())
             && (svcc::inpage::IsNoWait() || svcc::inpage::IsWaitDie())));
-    
+
     if (svcc::inpage::IsNextKeyLocking()) {
       inpage_lock_manager_ = std::make_unique<svcc::inpage::NextKeyLockManager>();
     } else {
       inpage_lock_manager_ = std::make_unique<svcc::inpage::HierarchicalLockManager>();
     }
-    
+
     background_version_gc_ = std::thread();
   }
 };

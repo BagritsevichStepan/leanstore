@@ -2,6 +2,8 @@
 
 #include "transaction/svcc/inpage/manager/inpage_lock_manager.h"
 
+#include <utility>
+
 namespace leanstore::transaction::svcc::inpage {
 
 /**
@@ -10,7 +12,10 @@ namespace leanstore::transaction::svcc::inpage {
 class NextKeyLockManager : public InPageLockManager {
  public:
   auto TryLock(const LockableTuple *key, pageid_t page_id, LockAcquisitionParams params,
-               std::span<u8> undo_payload, PageLockState::Guard &page_guard) -> LockAcquisitionStatus override;
+               std::span<const u8> undo_payload,
+               PageLockState::Guard &page_guard) -> LockAcquisitionStatus override;
+
+  void AddAwaitedLock(const LockableTuple *key, pageid_t page_id, LockAcquisitionParams params) override;
 
   void ReleaseAllLocks(timestamp_t txn_ts, wid_t worker_id, const UndoFn &undo_cb,
                        const ReleaseLockFn &release_lock_cb) override;
@@ -25,13 +30,18 @@ class NextKeyLockManager : public InPageLockManager {
     pageid_t page_hint;
     LockScope shared;
     LockScope exclusive;
+    bool has_undo;
+
+    auto PrepareWantedAndUpgradeScopes(LockAcquisitionParams params) const -> std::pair<LockScope, LockScope>;
   };
 
   using HeldKeys = phmap::flat_hash_map<const LockableTuple *, HeldKeyLock, LockableTuple::HashPtr,
                                         LockableTuple::EqualPtr>;
 
-  void AddGrantedLock(HeldKeys::iterator held_key_it, const LockableTuple *key, size_t hash, pageid_t page_id,
-                      bool exclusive, LockScope granted_lock_scope, std::span<u8> undo_payload);
+  auto InsertHeldKey(const LockableTuple *key, size_t hash) -> HeldKeys::iterator;
+
+  void AddGrantedLock(HeldKeys::iterator held_key_it, pageid_t page_id, LockScope granted_lock_scope,
+                      bool exclusive);
 
   static thread_local inline HeldKeys held_keys;
 };

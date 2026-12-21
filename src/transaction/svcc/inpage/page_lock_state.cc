@@ -23,6 +23,14 @@ void AddIntentionsOfKeyLock(HierarchicalLock &page_lock, const LockState &key_lo
 
 }  // namespace
 
+auto PageLockState::Guard::UnlockPageIntention(LockPolicyParams policy) -> std::vector<wid_t> {
+  if (!policy.exclusive || owner_.page_lock_ == nullptr) {
+    return {};
+  }
+
+  return UnlockPage({PageLockMode::INTENTION_EXCLUSIVE, policy.worker_id, policy.txn_ts});
+}
+
 auto PageLockState::Guard::TryRelease(std::span<const u8> key,
                                       LockReleaseParams params) -> std::optional<std::vector<wid_t>> {
   auto *table = GetLockTableIfExists();
@@ -35,11 +43,8 @@ auto PageLockState::Guard::TryRelease(std::span<const u8> key,
     return std::nullopt;
   }
 
-  if (params.policy.exclusive && owner_.page_lock_ != nullptr) {
-    const auto page_workers_to_wake =
-      UnlockPage({PageLockMode::INTENTION_EXCLUSIVE, params.policy.worker_id, params.policy.txn_ts});
-    workers_to_wake->insert(workers_to_wake->end(), page_workers_to_wake.begin(), page_workers_to_wake.end());
-  }
+  const auto page_workers_to_wake = UnlockPageIntention(params.policy);
+  workers_to_wake->insert(workers_to_wake->end(), page_workers_to_wake.begin(), page_workers_to_wake.end());
 
   return workers_to_wake;
 }

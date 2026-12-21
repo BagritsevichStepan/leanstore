@@ -32,6 +32,7 @@ class PageLockState {
 
     auto TryLockPage(PageLockAcquisitionParams params) -> LockAcquisitionStatus;
     auto UnlockPage(PageLockReleaseParams params) -> std::vector<wid_t>;
+    auto UnlockPageIntention(LockPolicyParams policy) -> std::vector<wid_t>;
 
     auto TryRelease(std::span<const u8> key, LockReleaseParams params) -> std::optional<std::vector<wid_t>>;
     auto Release(std::span<const u8> key, LockReleaseParams params) -> std::vector<wid_t>;
@@ -56,6 +57,12 @@ class PageLockState {
   auto operator=(const PageLockState &) -> PageLockState & = delete;
 
   auto Lock() -> Guard;
+
+  template <typename SpillFn>
+  void Evict(SpillFn &&spill);
+
+  template <typename RestoreFn>
+  void Restore(RestoreFn &&restore);
 
  private:
   sync::HybridLatch latch_;
@@ -114,6 +121,36 @@ inline PageLockState::PageLockState() {
 
 inline auto PageLockState::Lock() -> Guard {
   return Guard(*this);
+}
+
+template <typename SpillFn>
+void PageLockState::Evict(SpillFn &&spill) {
+  sync::HybridGuard guard(&latch_, sync::GuardMode::EXCLUSIVE);
+
+  Ensure(state_ == State::IN_MEMORY);
+
+  if (table_ != nullptr && !table_->IsEmpty()) {
+    spill(*table_);
+    state_ = State::EVICTED_WITH_LOCKS;
+  } else {
+    state_ = State::EVICTED;
+  }
+
+  table_.reset();
+}
+
+template <typename RestoreFn>
+void PageLockState::Restore(RestoreFn &&restore) {
+  sync::HybridGuard guard(&latch_, sync::GuardMode::EXCLUSIVE);
+
+  Ensure(state_ == State::EVICTED || state_ == State::EVICTED_WITH_LOCKS);
+
+  if (state_ == State::EVICTED_WITH_LOCKS) {
+    table_ = std::make_unique<PageLockTable>();
+    restore(*table_);
+  }
+
+  state_ = State::IN_MEMORY;
 }
 
 }  // namespace leanstore::transaction::svcc::inpage

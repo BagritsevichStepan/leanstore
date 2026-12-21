@@ -7,16 +7,6 @@
 
 namespace leanstore::transaction::svcc::inpage {
 
-namespace {
-
-template <typename LockState>
-inline constexpr bool IS_NEXT_KEY_LOCK_STATE = false;
-
-template <typename LockState>
-inline constexpr bool IS_NEXT_KEY_LOCK_STATE<NextKeyLockState<LockState>> = true;
-
-}  // namespace
-
 auto PageLockTable::TryAcquire(std::span<const u8> key, LockAcquisitionParams params, LockScope upgrade_scope)
   -> LockAcquisitionResult {
   auto key_view = AsKey(key);

@@ -106,7 +106,7 @@ void PageLockTable::MoveLocksAboveInto(std::span<const u8> separator, const Comp
       for (auto it = entries.begin(); it != entries.end();) {
         auto next = std::next(it);
 
-        if (CompareKeys(it->first, separator_view, cmp) > 0) {
+        if (it->first.empty() || CompareKeys(it->first, separator_view, cmp) > 0) {
           on_right(it->second);
           auto result = right_entries.insert(entries.extract(it));
           Ensure(result.inserted);

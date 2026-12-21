@@ -35,7 +35,8 @@ class BTree : public KVInterface {
   auto LookUp(std::span<u8> key, const AccessPayloadFunc &read_cb) -> OpResult override;
   auto Insert(std::span<u8> key, std::span<const u8> payload) -> OpResult override;
   auto Remove(std::span<u8> key) -> OpResult override;
-  auto Upsert(std::span<u8> key, std::span<const u8> payload) -> OpResult;
+  auto Remove(std::span<u8> key, bool skip_locking) -> OpResult;
+  auto Upsert(std::span<u8> key, std::span<const u8> payload, bool skip_locking = false) -> OpResult;
   auto Update(std::span<u8> key, std::span<const u8> payload, const AccessPayloadFunc &func) -> OpResult override;
   auto UpdateInPlace(std::span<u8> key, const ModifyPayloadFunc &func, FixedSizeDelta *delta) -> OpResult override;
   auto ScanAscending(std::span<u8> key, const AccessRecordFunc &fn) -> OpResult override;
@@ -89,9 +90,10 @@ class BTree : public KVInterface {
 
   /* Insert/Update utilities */
   auto InsertIntoLeaf(sync::OptimisticGuard<BTreeNode> &parent, sync::OptimisticGuard<BTreeNode> &node,
-                      std::span<u8> key, std::span<const u8> payload) -> OpResult;
+                      std::span<u8> key, std::span<const u8> payload, bool skip_locking) -> OpResult;
   auto UpdateLeafEntry(sync::OptimisticGuard<BTreeNode> &parent, sync::OptimisticGuard<BTreeNode> &node, u16 slot_id,
-                       std::span<u8> key, std::span<const u8> payload, const AccessPayloadFunc &func) -> OpResult;
+                       std::span<u8> key, std::span<const u8> payload, const AccessPayloadFunc &func,
+                       bool skip_locking) -> OpResult;
 
   /* Access record utility for scan */
   auto AccessRecord(sync::OptimisticGuard<BTreeNode> &node, u64 pos, const AccessRecordFunc &fn) -> OpResult;

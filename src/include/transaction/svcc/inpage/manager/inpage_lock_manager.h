@@ -1,14 +1,11 @@
 #pragma once
 
-#include "common/exceptions.h"
 #include "common/typedefs.h"
 #include "transaction/lockable_tuple.h"
 #include "transaction/svcc/inpage/detail/txn_arena.h"
 #include "transaction/svcc/inpage/detail/waiter_workers_slots.h"
 #include "transaction/svcc/inpage/lock_granularity.h"
 #include "transaction/svcc/inpage/page_lock_state.h"
-
-#include "parallel_hashmap/phmap.h"
 
 #include <cstring>
 #include <functional>
@@ -35,7 +32,10 @@ class InPageLockManager {
   auto operator=(const InPageLockManager &) -> InPageLockManager & = delete;
 
   virtual auto TryLock(const LockableTuple *key, pageid_t page_id, LockAcquisitionParams params,
-                       std::span<u8> undo_payload, PageLockState::Guard &page_guard) -> LockAcquisitionStatus = 0;
+                       std::span<const u8> undo_payload,
+                       PageLockState::Guard &page_guard) -> LockAcquisitionStatus = 0;
+
+  virtual void AddAwaitedLock(const LockableTuple *key, pageid_t page_id, LockAcquisitionParams params) = 0;
 
   virtual void ReleaseAllLocks(timestamp_t txn_ts, wid_t worker_id, const UndoFn &undo_cb,
                                const ReleaseLockFn &release_lock_cb) = 0;
@@ -46,6 +46,8 @@ class InPageLockManager {
   void WaitUntilGranted(wid_t worker_id);
 
   virtual auto EmptyLocalSet() -> bool = 0;
+
+  static auto CopyUndoPayload(std::span<const u8> undo_payload) -> std::span<const u8>;
 
  protected:
   /* Above it, the table of the held locks is freed at the end of a transaction instead of cleared slot by slot */
@@ -79,6 +81,10 @@ inline void InPageLockManager::WakeWaiters(std::span<const wid_t> workers) {
   for (auto worker_id : workers) {
     waiter_slots_.WakeWorker(worker_id);
   }
+}
+
+inline auto InPageLockManager::CopyUndoPayload(std::span<const u8> undo_payload) -> std::span<const u8> {
+  return arena.Copy(undo_payload);
 }
 
 }  // namespace leanstore::transaction::svcc::inpage

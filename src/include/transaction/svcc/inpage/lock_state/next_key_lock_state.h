@@ -33,6 +33,12 @@ class NextKeyLockState {
   LockState range_;
 };
 
+template <typename LockState>
+inline constexpr bool IS_NEXT_KEY_LOCK_STATE = false;
+
+template <typename LockState>
+inline constexpr bool IS_NEXT_KEY_LOCK_STATE<NextKeyLockState<LockState>> = true;
+
 // Implementation
 template <class LockState>
 auto NextKeyLockState<LockState>::TryAcquire(LockAcquisitionParams params, LockScope upgrade_scope)
@@ -41,14 +47,14 @@ auto NextKeyLockState<LockState>::TryAcquire(LockAcquisitionParams params, LockS
   bool exact_key_acquired = false;
   bool range_acquired = false;
 
-  if (params.scope.CoversExactKey()) {
-    result = exact_key_.TryAcquire(params.policy, upgrade_scope.CoversExactKey());
-    exact_key_acquired = (result == LockAcquisitionStatus::ACQUIRED);
-  }
-
-  if (result == LockAcquisitionStatus::ACQUIRED && params.scope.CoversRange()) {
+  if (params.scope.CoversRange()) {
     result = range_.TryAcquire(params.policy, upgrade_scope.CoversRange());
     range_acquired = (result == LockAcquisitionStatus::ACQUIRED);
+  }
+
+  if (result == LockAcquisitionStatus::ACQUIRED && params.scope.CoversExactKey()) {
+    result = exact_key_.TryAcquire(params.policy, upgrade_scope.CoversExactKey());
+    exact_key_acquired = (result == LockAcquisitionStatus::ACQUIRED);
   }
 
   return {result, LockScope(exact_key_acquired, range_acquired)};

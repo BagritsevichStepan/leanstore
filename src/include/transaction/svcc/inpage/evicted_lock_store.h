@@ -22,7 +22,7 @@ class EvictedLockStore {
 
   /* Releases the lock of (pid, key) of the evicted page pid, which must be in the store; erases it once free.
    * Returns the waiters to wake up */
-  auto Release(pageid_t pid, std::span<const u8> key, timestamp_t txn_ts, bool exclusive) -> std::vector<wid_t>;
+  auto Release(pageid_t pid, std::span<const u8> key, LockReleaseParams params) -> std::vector<wid_t>;
 
  private:
   storage::BTree tree_;

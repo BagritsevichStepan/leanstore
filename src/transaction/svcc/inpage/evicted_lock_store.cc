@@ -1,12 +1,12 @@
 #include "transaction/svcc/inpage/evicted_lock_store.h"
 #include "common/exceptions.h"
-#include "transaction/svcc/inpage/no_wait_lock_state.h"
-#include "transaction/svcc/inpage/wait_die_lock_state.h"
+#include "transaction/svcc/inpage/lock_state/next_key_lock_state.h"
+#include "transaction/svcc/inpage/lock_state/no_wait_lock_state.h"
+#include "transaction/svcc/inpage/lock_state/wait_die_lock_state.h"
 
 #include <endian.h>
 #include <algorithm>
 #include <cstring>
-#include <type_traits>
 #include <utility>
 
 namespace leanstore::transaction::svcc::inpage {
@@ -31,15 +31,15 @@ auto StoreKey(pageid_t pid, std::span<const u8> key) -> std::vector<u8> {
 }
 
 template <class LockState>
-auto ReleaseSpilledLock(std::span<u8> lock_payload, timestamp_t txn_ts, bool exclusive)
+auto ReleaseSpilledLock(std::span<u8> lock_payload, LockReleaseParams params)
   -> std::pair<std::vector<wid_t>, bool> {
   LockState lock = LockState::FromRawBytes(lock_payload);
 
   std::vector<wid_t> workers_to_wake;
-  if constexpr (std::is_same_v<LockState, NoWaitLockState>) {
-    lock.Release(exclusive);
+  if constexpr (IS_NEXT_KEY_LOCK_STATE<LockState>) {
+    workers_to_wake = lock.Release(params.scope, params.policy.txn_ts, params.policy.exclusive);
   } else {
-    workers_to_wake = lock.Release(txn_ts);
+    workers_to_wake = lock.Release(params.policy.txn_ts, params.policy.exclusive);
   }
 
   const bool lock_is_free = lock.IsFree();
@@ -83,8 +83,11 @@ void EvictedLockStore::Restore(pageid_t pid, PageLockTable &table) {
   Ensure(extraction_result == OpResult::OK);
 }
 
-auto EvictedLockStore::Release(pageid_t pid, std::span<const u8> key, timestamp_t txn_ts, bool exclusive)
+auto EvictedLockStore::Release(pageid_t pid, std::span<const u8> key, LockReleaseParams params)
   -> std::vector<wid_t> {
+  const bool is_next_key_locking = IsNextKeyLocking();
+  const bool is_no_wait = IsNoWait();
+
   auto stored_key = StoreKey(pid, key);
 
   std::vector<wid_t> workers_to_wake;
@@ -93,9 +96,20 @@ auto EvictedLockStore::Release(pageid_t pid, std::span<const u8> key, timestamp_
   auto update_result = tree_.UpdateInPlace(
     stored_key,
     [&](std::span<u8> payload) {
-      auto released = IsNoWait() ? ReleaseSpilledLock<NoWaitLockState>(payload, txn_ts, exclusive)
-                                 : ReleaseSpilledLock<WaitDieLockState>(payload, txn_ts, exclusive);
-      
+      std::pair<std::vector<wid_t>, bool> released;
+
+      if (is_next_key_locking) {
+        if (is_no_wait) {
+          released = ReleaseSpilledLock<NextKeyLockState<NoWaitLockState>>(payload, params);
+        } else {
+          released = ReleaseSpilledLock<NextKeyLockState<WaitDieLockState>>(payload, params);
+        }
+      } else if (is_no_wait) {
+        released = ReleaseSpilledLock<NoWaitLockState>(payload, params);
+      } else {
+        released = ReleaseSpilledLock<WaitDieLockState>(payload, params);
+      }
+
       workers_to_wake = std::move(released.first);
       lock_is_free = released.second;
     },

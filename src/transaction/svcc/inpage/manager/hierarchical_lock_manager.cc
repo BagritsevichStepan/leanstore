@@ -7,44 +7,33 @@
 namespace leanstore::transaction::svcc::inpage {
 
 auto HierarchicalLockManager::TryLock(const LockableTuple *key, pageid_t page_id, LockAcquisitionParams params,
-                                      std::span<u8> undo_payload, PageLockState::Guard &page_guard)
+                                      std::span<const u8> undo_payload, PageLockState::Guard &page_guard)
   -> LockAcquisitionStatus {
   Ensure(params.scope.Count() == 1);
 
   if (params.scope.CoversRange()) {
     return TryLockPage(page_id, params.policy, page_guard);
   }
+  return TryLockKey(key, page_id, params, undo_payload, page_guard);
+}
+
+void HierarchicalLockManager::AddAwaitedLock(const LockableTuple *key, pageid_t page_id,
+                                             LockAcquisitionParams params) {
+  if (awaits_page_lock) {
+    awaits_page_lock = false;
+    return;
+  }
 
   const auto hash = read_locks.hash(key);
-  auto write_lock_it = write_locks.find(key, hash);
-
-  if (write_lock_it != write_locks.end()) {
-    write_lock_it->second.page_hint = page_id;
-    return LockAcquisitionStatus::ACQUIRED;
-  }
-
-  auto read_lock_it = read_locks.find(key, hash);
-  const bool exclusive = params.policy.exclusive;
-  const bool holds_page_lock = held_page_locks.contains(page_id);
-
-  if (!exclusive) {
-    if (read_lock_it != read_locks.end()) {
-      read_lock_it->second = page_id;
-      return LockAcquisitionStatus::ACQUIRED;
-    }
-
-    if (holds_page_lock) {
-      return LockAcquisitionStatus::ACQUIRED;
-    }
-  }
-
-  return TryLockKey(key, hash, read_lock_it, page_id, holds_page_lock, params, undo_payload, page_guard);
+  AddGrantedLock(key, hash, read_locks.find(key, hash), page_id, params.policy.exclusive, std::nullopt);
 }
 
 void HierarchicalLockManager::ReleaseAllLocks(timestamp_t txn_ts, wid_t worker_id, const UndoFn &undo_cb,
                                               const ReleaseLockFn &release_lock_cb) {
   for (const auto &[key, write_lock] : write_locks) {
-    undo_cb(key, write_lock.undo_payload);
+    if (write_lock.undo_payload.has_value()) {
+      undo_cb(key, *write_lock.undo_payload);
+    }
   }
 
   for (const auto &[key, page_hint] : read_locks) {
@@ -70,7 +59,6 @@ void HierarchicalLockManager::ReleaseAllLocks(timestamp_t txn_ts, wid_t worker_i
   clear_container_cb(write_locks);
 
   held_page_locks.clear();
-  holds_pending_page_lock = false;
   arena.Reset();
 }
 
@@ -87,29 +75,54 @@ auto HierarchicalLockManager::TryLockPage(pageid_t page_id, LockPolicyParams par
     held_page_locks.insert(page_id);
   }
 
+  UpdateAwaitsPageLock(status);
   return status;
 }
 
-auto HierarchicalLockManager::TryLockKey(const LockableTuple *key, size_t hash, ReadLocks::iterator read_lock_it,
-                                         pageid_t page_id, bool holds_page_lock, LockAcquisitionParams params,
-                                         std::span<u8> undo_payload,
+auto HierarchicalLockManager::TryLockKey(const LockableTuple *key, pageid_t page_id, LockAcquisitionParams params,
+                                         std::span<const u8> undo_payload,
                                          PageLockState::Guard &page_guard) -> LockAcquisitionStatus {
-  const bool holds_shared = (read_lock_it != read_locks.end());
+  const auto hash = read_locks.hash(key);
+  auto write_lock_it = write_locks.find(key, hash);
+
+  if (write_lock_it != write_locks.end()) {
+    auto &write_lock = write_lock_it->second;
+
+    write_lock.page_hint = page_id;
+    if (params.policy.exclusive && !write_lock.undo_payload.has_value()) {
+      write_lock.undo_payload = undo_payload;
+    }
+
+    return LockAcquisitionStatus::ACQUIRED;
+  }
+
   const bool exclusive = params.policy.exclusive;
 
-  if (exclusive && !holds_pending_page_lock) {
+  auto read_lock_it = read_locks.find(key, hash);
+  const bool holds_shared = (read_lock_it != read_locks.end());
+
+  if (!exclusive && read_lock_it != read_locks.end()) {
+    read_lock_it->second = page_id;
+    return LockAcquisitionStatus::ACQUIRED;
+  }
+
+  const bool holds_page_lock = held_page_locks.contains(page_id);
+  if (!exclusive && holds_page_lock) {
+    return LockAcquisitionStatus::ACQUIRED;
+  }
+
+  if (exclusive) {
     const auto page_status = page_guard.TryLockPage(
       {PageLockMode::INTENTION_EXCLUSIVE, params.policy.worker_id, params.policy.txn_ts, holds_page_lock});
 
     if (page_status != LockAcquisitionStatus::ACQUIRED) {
+      UpdateAwaitsPageLock(page_status);
       return page_status;
     }
   }
 
   auto &lock_table = page_guard.GetOrCreateLockTable();
   const auto result = lock_table.TryAcquire({key->key, key->key_len}, params, LockScope(holds_shared, false));
-
-  holds_pending_page_lock = exclusive && (result.status == LockAcquisitionStatus::MUST_WAIT);
 
   if (result.status == LockAcquisitionStatus::ABORT && exclusive) {
     WakeWaiters(page_guard.UnlockPage(
@@ -126,7 +139,7 @@ auto HierarchicalLockManager::TryLockKey(const LockableTuple *key, size_t hash, 
 
 void HierarchicalLockManager::AddGrantedLock(const LockableTuple *key, size_t hash,
                                              ReadLocks::iterator read_lock_it, pageid_t page_id, bool exclusive,
-                                             std::span<u8> undo_payload) {
+                                             std::optional<std::span<const u8>> undo_payload) {
   if (!exclusive) {
     Ensure(read_lock_it == read_locks.end());
     read_locks.emplace_with_hash(hash, CopyTuple(*key), page_id);
@@ -140,7 +153,7 @@ void HierarchicalLockManager::AddGrantedLock(const LockableTuple *key, size_t ha
     read_locks.erase(read_lock_it);
   }
 
-  write_locks.emplace_with_hash(hash, owned_key, HeldWriteLock{arena.Copy(undo_payload), page_id});
+  write_locks.emplace_with_hash(hash, owned_key, HeldWriteLock{undo_payload, page_id});
 }
 
 void HierarchicalLockManager::ReleaseAllPageLocks(timestamp_t txn_ts, wid_t worker_id) {

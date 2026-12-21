@@ -196,7 +196,7 @@ void BTree::TrySplit(ExclusiveGuard<BTreeNode> &&parent, ExclusiveGuard<BTreeNod
         workers_to_wake = left_locks.SplitInto(txn.start_ts, holds_page_lock, right_locks,
                                                {sep_key, sep_info.len}, cmp_lambda_);
       }
-      
+
       lock_manager->WakeWaiters(workers_to_wake);
     }
 
@@ -339,7 +339,7 @@ void BTree::EnsureUnderfullInnersForMerge(BTreeNode *to_merge, std::span<u8> rep
 }
 
 auto BTree::InsertIntoLeaf(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<BTreeNode> &node, std::span<u8> key,
-                           std::span<const u8> payload) -> OpResult {
+                           std::span<const u8> payload, bool skip_locking) -> OpResult {
   const bool lock_before_space_check = IsSvccInPageLock() && IsHierarchicalLocking();
   if (!lock_before_space_check && !node->HasSpaceForKV(key.size(), payload.size())) {
     return OpResult::NEED_SPLIT;
@@ -349,7 +349,7 @@ auto BTree::InsertIntoLeaf(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<B
   bool found;
   auto pos = node->LowerBound(key, found, cmp_lambda_);
   if (found) {
-    if (IsSvccInPageLock() && !node.TryLockRead(metadata_slotid_, key, pos, true)) {
+    if (IsSvccInPageLock() && !skip_locking && !node.TryLockRead(metadata_slotid_, key, pos, true)) {
       return OpResult::ABORT_TX;
     }
     return OpResult::DUPLICATE;
@@ -360,7 +360,7 @@ auto BTree::InsertIntoLeaf(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<B
     return OpResult::ABORT_TX;
   }
 
-  if (IsSvccInPageLock() && !node.TryLockInsert(metadata_slotid_, key, pos)) {
+  if (IsSvccInPageLock() && !skip_locking && !node.TryLockInsert(metadata_slotid_, key, pos)) {
     return OpResult::ABORT_TX;
   }
 
@@ -386,7 +386,8 @@ auto BTree::InsertIntoLeaf(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<B
 }
 
 auto BTree::UpdateLeafEntry(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<BTreeNode> &node, u16 slot_id,
-                            std::span<u8> key, std::span<const u8> payload, const AccessPayloadFunc &func) -> OpResult {
+                            std::span<u8> key, std::span<const u8> payload, const AccessPayloadFunc &func,
+                            bool skip_locking) -> OpResult {
   auto curr_payload = node->GetPayload(slot_id);
 
   const bool lock_before_space_check = IsSvccInPageLock() && IsHierarchicalLocking();
@@ -403,7 +404,7 @@ auto BTree::UpdateLeafEntry(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<
     return OpResult::ABORT_TX;
   }
 
-  if (IsSvccInPageLock() && !node.TryLockUpdate(metadata_slotid_, curr_payload, key)) {
+  if (IsSvccInPageLock() && !skip_locking && !node.TryLockUpdate(metadata_slotid_, curr_payload, key)) {
     return OpResult::ABORT_TX;
   }
 
@@ -504,7 +505,7 @@ auto BTree::Insert(std::span<u8> key, std::span<const u8> payload) -> OpResult {
       auto [parent, node] = FindLeafOptimisticWithParent(key);
 
       // Found the leaf node to insert new data
-      auto op_ret = InsertIntoLeaf(parent, node, key, payload);
+      auto op_ret = InsertIntoLeaf(parent, node, key, payload, false);
       if (op_ret != OpResult::NEED_SPLIT) { return op_ret; }
 
       // The leaf node doesn't have enough space, we have to split it
@@ -519,7 +520,7 @@ auto BTree::Insert(std::span<u8> key, std::span<const u8> payload) -> OpResult {
 
 // This API is mostly used for UNDO during transaction abort
 // It has many duplicated code with Insert/Update -- we should refactor it later
-auto BTree::Upsert(std::span<u8> key, std::span<const u8> payload) -> OpResult {
+auto BTree::Upsert(std::span<u8> key, std::span<const u8> payload, bool skip_locking) -> OpResult {
   assert((key.size() + payload.size()) <= BTreeNode::MAX_RECORD_SIZE);
 
   while (true) {
@@ -531,11 +532,11 @@ auto BTree::Upsert(std::span<u8> key, std::span<const u8> payload) -> OpResult {
       auto slot_id = node->LowerBound(key, found, cmp_lambda_);
       if (!found) {
         // Try to insert the key-value
-        auto op_ret = InsertIntoLeaf(parent, node, key, payload);
+        auto op_ret = InsertIntoLeaf(parent, node, key, payload, skip_locking);
         if (op_ret == OpResult::DUPLICATE) { continue; }
         if (op_ret != OpResult::NEED_SPLIT) { return op_ret; }
       } else {
-        auto op_ret = UpdateLeafEntry(parent, node, slot_id, key, payload, {});
+        auto op_ret = UpdateLeafEntry(parent, node, slot_id, key, payload, {}, skip_locking);
         if (op_ret != OpResult::NEED_SPLIT) { return op_ret; }
       }
 
@@ -550,6 +551,10 @@ auto BTree::Upsert(std::span<u8> key, std::span<const u8> payload) -> OpResult {
 }
 
 auto BTree::Remove(std::span<u8> key) -> OpResult {
+  return Remove(key, false);
+}
+
+auto BTree::Remove(std::span<u8> key, bool skip_locking) -> OpResult {
   while (true) {
     try {
       OptimisticGuard<BTreeNode> parent(buffer_, metadata_pid_);
@@ -567,7 +572,7 @@ auto BTree::Remove(std::span<u8> key) -> OpResult {
       auto slot_id = node->LowerBound(key, found, cmp_lambda_);
       // TODO(XXX): Should we return OpResult::ABORT_TX here if an uncommited txn deleted the key?
       if (!found) {
-        if (IsSvccInPageLock() && !node.TryLockRead(metadata_slotid_, key, slot_id, false)) {
+        if (IsSvccInPageLock() && !skip_locking && !node.TryLockRead(metadata_slotid_, key, slot_id, false)) {
           return OpResult::ABORT_TX;
         }
         return OpResult::NOT_FOUND;
@@ -582,7 +587,7 @@ auto BTree::Remove(std::span<u8> key) -> OpResult {
         return OpResult::ABORT_TX;
       }
 
-      if (IsSvccInPageLock() && !node.TryLockDelete(metadata_slotid_, payload, key, slot_id)) {
+      if (IsSvccInPageLock() && !skip_locking && !node.TryLockDelete(metadata_slotid_, payload, key, slot_id)) {
         return OpResult::ABORT_TX;
       }
 
@@ -666,7 +671,7 @@ auto BTree::Update(std::span<u8> key, std::span<const u8> payload, const AccessP
       }
 
       // Try update
-      auto op_ret = UpdateLeafEntry(parent, node, slot_id, key, payload, func);
+      auto op_ret = UpdateLeafEntry(parent, node, slot_id, key, payload, func, false);
       if (op_ret != OpResult::NEED_SPLIT) { return op_ret; }
 
       // The leaf node doesn't have enough space, we have to split it
@@ -978,7 +983,13 @@ auto BTree::ScanDescending(std::span<u8> key, const AccessRecordFunc &fn) -> OpR
       // LowerBound search always return the first position whose key >= the search key
       // hence, if LowerBound doesn't give an exact match, the found key will > search key as we scan desc,
       // any key > search key should be overlooked, i.e. start from pos - 1
-      if (!found) { pos--; }
+      if (!found) {
+        if (IsSvccInPageLock() && !LockScanTail(node, static_cast<leng_t>(pos))) {
+          return OpResult::ABORT_TX;
+        }
+
+        pos--;
+      }
       while (true) {
         while (pos >= 0) {
           if (pos < node->header.count) {
@@ -1106,7 +1117,7 @@ auto BTree::ReleaseInPageLock(std::span<const u8> key, pageid_t leaf_hint,
         if (lock_state == nullptr) {
           // An inner node
           OptimisticGuard<BTreeNode> node(buffer_, child, parent);
-          child = node->FindChild(key, cmp_lambda_);
+          child = key.empty() ? node->header.right_most_child : node->FindChild(key, cmp_lambda_);
           parent = std::move(node);
           continue;
         }
@@ -1120,7 +1131,12 @@ auto BTree::ReleaseInPageLock(std::span<const u8> key, pageid_t leaf_hint,
         }
 
         Ensure(guard.IsEvictedWithLocks());
-        return buffer_->EvictedLocks().Release(child, key, params.policy.txn_ts, params.policy.exclusive);
+
+        auto workers_to_wake = buffer_->EvictedLocks().Release(child, key, params);
+        const auto page_workers_to_wake = guard.UnlockPageIntention(params.policy);
+        workers_to_wake.insert(workers_to_wake.end(), page_workers_to_wake.begin(), page_workers_to_wake.end());
+
+        return workers_to_wake;
       }
     } catch (const sync::RestartException &) {}
   }

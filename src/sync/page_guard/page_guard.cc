@@ -27,6 +27,8 @@ using transaction::svcc::inpage::LockPolicyParams;
 using transaction::svcc::inpage::LockScope;
 using transaction::svcc::inpage::PageLockState;
 
+inline constexpr u32 MAX_IN_PAGE_LOCK_WAITS = 8;
+
 template <class PageClass>
 PageGuard<PageClass>::PageGuard() : PageGuard<PageClass>(nullptr, 0, GuardMode::MOVED) {}
 
@@ -95,26 +97,33 @@ auto PageGuard<PageClass>::LockInPage(const std::vector<InPageLockRequest> &requ
   auto *lock_manager = txn.InPageLockManager();
 
   const LockPolicyParams policy{txn.worker_id, txn.start_ts, exclusive};
+  const auto undo_payload_copy = leanstore::transaction::svcc::inpage::InPageLockManager::CopyUndoPayload(undo_payload);
 
   std::optional<PageLockState::Guard> guard{lock_state->Lock()};
   ValidateOrRestart(false);
 
-  for (size_t i = 0; i < requests.size(); i++) {
-    const LockAcquisitionParams params{policy, requests[i].second};
-    const auto payload = (i == 0) ? undo_payload : std::span<u8>{};
+  u32 wait_count = 0;
 
-    auto result = lock_manager->TryLock(requests[i].first, page_id_, params, payload, *guard);
+  for (const auto &request : requests) {
+    const LockAcquisitionParams params{policy, request.second};
 
-    if (result == LockAcquisitionStatus::MUST_WAIT) {
+    auto result = lock_manager->TryLock(request.first, page_id_, params, undo_payload_copy, *guard);
+
+    while (result == LockAcquisitionStatus::MUST_WAIT) {
       guard.reset();
-      WaitForInPageLock(txn.worker_id);
 
-      /* Fast path: WaitForInPageLock does not throw RestartException, the lock is granted */
+      WaitForInPageLock(txn.worker_id);
+      lock_manager->AddAwaitedLock(request.first, page_id_, params);
+
+      wait_count++;
+      if (wait_count == MAX_IN_PAGE_LOCK_WAITS) {
+        return false;
+      }
+
       guard.emplace(lock_state->Lock());
       ValidateOrRestart(false);
 
-      result = lock_manager->TryLock(requests[i].first, page_id_, params, payload, *guard);
-      Ensure(result == LockAcquisitionStatus::ACQUIRED);
+      result = lock_manager->TryLock(request.first, page_id_, params, undo_payload_copy, *guard);
     }
 
     if (result != LockAcquisitionStatus::ACQUIRED) {
@@ -175,10 +184,10 @@ auto PageGuard<storage::BTreeNode>::LockGapOwnerInPage(leng_t tree_id, leng_t po
   node->GetFullKeyOrUpperFence(pos, gap_owner_key_len, gap_owner->key);
 
   std::vector<InPageLockRequest> requests;
-  if (exact_key != nullptr) {
-    requests.emplace_back(exact_key, LockScope(true, false));
-  }
   requests.emplace_back(gap_owner, LockScope(false, true));
+  if (exact_key != nullptr) {
+    requests.emplace_back(exact_key, LockScope(true, true));
+  }
 
   return LockInPage(requests, undo_payload, exclusive);
 }
