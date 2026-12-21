@@ -1,122 +1,82 @@
 #include "transaction/svcc/inpage/page_lock/wait_die_hierarchical_lock.h"
 
+#include <limits>
+
 namespace leanstore::transaction::svcc::inpage {
-
-namespace {
-
-auto IsAlreadyGranted(PageLockMode wanted_lock_mode, const PageOwnerNode* owner) -> bool {
-  return owner != nullptr && ((wanted_lock_mode == PageLockMode::SHARED && owner->holds_shared) ||
-         (wanted_lock_mode == PageLockMode::EXCLUSIVE && owner->holds_exclusive));
-}
-
-}  // namespace
 
 auto PageOwnerNode::ConflictsWith(PageLockMode wanted_lock_mode) const -> bool {
   switch (wanted_lock_mode) {
-    case PageLockMode::INTENTION_SHARED:
-      return holds_exclusive;
     case PageLockMode::INTENTION_EXCLUSIVE:
-      return holds_exclusive || holds_shared;
+      return holds_shared;
     case PageLockMode::SHARED:
-      return holds_exclusive || intention_exclusive_count > 0;
-    case PageLockMode::EXCLUSIVE:
-      return holds_exclusive || holds_shared || intention_shared_count > 0 || intention_exclusive_count > 0;
+      return intention_exclusive_count > 0;
     default:
       UnreachableCode();
   }
 }
 
-auto PageOwnerNode::HoldsNothing() const -> bool {
-  return intention_shared_count == 0 && intention_exclusive_count == 0 && !holds_shared && !holds_exclusive;
-}
+auto WaitDieHierarchicalLock::TryAcquire(PageLockAcquisitionParams params) -> LockAcquisitionStatus {
+  auto *own_owner = owners_.Find(params.txn_ts);
 
-auto WaitDieHierarchicalLock::TryAcquire(PageLockParams params,
-                                         bool holds_intention_shared) -> LockAcquisitionStatus {
-  const auto *own_owner = owners_.Find(params.txn_ts);
-
-  if (IsAlreadyGranted(params.wanted_lock_mode, own_owner)) {
+  if (own_owner != nullptr && params.wanted_lock_mode == PageLockMode::SHARED && own_owner->holds_shared) {
     return LockAcquisitionStatus::ACQUIRED;
   }
 
   const bool has_conflicting_owner = HasConflictingOwner(params.wanted_lock_mode, params.txn_ts);
   if (!has_conflicting_owner && (own_owner != nullptr || waiters_.IsEmpty())) {
-    Acquire(params, holds_intention_shared);
+    if (own_owner == nullptr) {
+      own_owner = &owners_.Insert({params.txn_ts});
+    }
+
+    switch (params.wanted_lock_mode) {
+      case PageLockMode::INTENTION_EXCLUSIVE:
+        Ensure(own_owner->intention_exclusive_count < std::numeric_limits<u32>::max());
+        own_owner->intention_exclusive_count++;
+        break;
+      case PageLockMode::SHARED:
+        own_owner->holds_shared = true;
+        break;
+      default:
+        UnreachableCode();
+    }
+
     return LockAcquisitionStatus::ACQUIRED;
   }
 
   if (params.txn_ts <= GetOldestOwnerTimestamp()) {
     Ensure(!waiters_.Contains(params.txn_ts));
-    waiters_.Insert(
-      {params.txn_ts, params.worker_id, params.wanted_lock_mode, holds_intention_shared});
+    waiters_.Insert({params.txn_ts, params.worker_id, params.wanted_lock_mode});
     return LockAcquisitionStatus::MUST_WAIT;
   }
 
   return LockAcquisitionStatus::ABORT;
 }
 
-auto WaitDieHierarchicalLock::Release(PageLockMode mode, timestamp_t txn_ts,
-                                      bool restore_intention_shared) -> std::vector<wid_t> {
-  auto *owner = owners_.Find(txn_ts);
+auto WaitDieHierarchicalLock::Release(PageLockReleaseParams params) -> std::vector<wid_t> {
+  auto *owner = owners_.Find(params.txn_ts);
   Ensure(owner != nullptr);
 
-  switch (mode) {
-    case PageLockMode::INTENTION_SHARED:
-      Ensure(owner->intention_shared_count > 0);
-      owner->intention_shared_count--;
-      break;
+  switch (params.held_lock_mode) {
     case PageLockMode::INTENTION_EXCLUSIVE:
       Ensure(owner->intention_exclusive_count > 0);
       owner->intention_exclusive_count--;
-      if (restore_intention_shared) {
-        owner->intention_shared_count++;
-      }
       break;
     case PageLockMode::SHARED:
       Ensure(owner->holds_shared);
       owner->holds_shared = false;
       break;
-    case PageLockMode::EXCLUSIVE:
-      Ensure(owner->holds_exclusive);
-      owner->holds_exclusive = false;
-      break;
     default:
       UnreachableCode();
   }
 
-  if (owner->HoldsNothing()) {
-    owners_.Remove(txn_ts);
+  if (!owner->holds_shared && owner->intention_exclusive_count == 0) {
+    owners_.Remove(params.txn_ts);
   }
 
-  return PromoteWaiters();
+  return WakeWaitersToRetry();
 }
 
-void WaitDieHierarchicalLock::Acquire(PageLockParams params, bool holds_intention_shared) {
-  auto &owner = owners_.GetOrInsert({params.txn_ts});
-
-  switch (params.wanted_lock_mode) {
-    case PageLockMode::INTENTION_SHARED:
-      owner.intention_shared_count++;
-      return;
-    case PageLockMode::INTENTION_EXCLUSIVE:
-      owner.intention_exclusive_count++;
-      if (holds_intention_shared) {
-        Ensure(owner.intention_shared_count > 0);
-        owner.intention_shared_count--;
-      }
-      return;
-    case PageLockMode::SHARED:
-      owner.holds_shared = true;
-      return;
-    case PageLockMode::EXCLUSIVE:
-      owner.holds_shared = false;
-      owner.holds_exclusive = true;
-      return;
-    default:
-      UnreachableCode();
-  }
-}
-
-auto WaitDieHierarchicalLock::PromoteWaiters() -> std::vector<wid_t> {
+auto WaitDieHierarchicalLock::WakeWaitersToRetry() -> std::vector<wid_t> {
   std::vector<wid_t> workers_to_wake;
 
   const size_t waiter_count = waiters_.Size();
@@ -127,13 +87,38 @@ auto WaitDieHierarchicalLock::PromoteWaiters() -> std::vector<wid_t> {
       break;
     }
 
-    Acquire({waiter.wanted_lock_mode, waiter.worker_id, waiter.ts}, waiter.holds_intention_shared);
-
     workers_to_wake.push_back(waiter.worker_id);
     waiters_.PopBack();
   }
 
   return workers_to_wake;
+}
+
+void WaitDieHierarchicalLock::AddIntentionsOfKeyLock(const WaitDieLockState &key_lock) {
+  if (key_lock.owners_mode_ == LockMode::EXCLUSIVE) {
+    key_lock.owners_.ForEach([&](const OwnerNode &key_owner) { AddIntentionExclusive(key_owner.ts); });
+  }
+
+  key_lock.waiters_.ForEach([&](const WaiterNode &waiter) {
+    if (waiter.mode != LockMode::SHARED) {
+      AddIntentionExclusive(waiter.ts);
+    }
+  });
+}
+
+void WaitDieHierarchicalLock::AddIntentionExclusive(timestamp_t txn_ts) {
+  auto& owner = owners_.GetOrInsert({txn_ts});
+  Ensure(owner.intention_exclusive_count < std::numeric_limits<u32>::max());
+  owner.intention_exclusive_count++;
+}
+
+auto WaitDieHierarchicalLock::GetWaiters() const -> std::vector<wid_t> {
+  std::vector<wid_t> workers;
+  workers.reserve(waiters_.Size());
+
+  waiters_.ForEach([&](const PageWaiterNode &waiter) { workers.push_back(waiter.worker_id); });
+
+  return workers;
 }
 
 auto WaitDieHierarchicalLock::HasConflictingOwner(PageLockMode wanted_lock_mode, timestamp_t txn_ts) const -> bool {

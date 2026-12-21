@@ -7,7 +7,6 @@
 #include "transaction/svcc/inpage/lock_state/no_wait_lock_state.h"
 #include "transaction/svcc/inpage/lock_state/wait_die_lock_state.h"
 
-#include <algorithm>
 #include <cstring>
 #include <span>
 #include <type_traits>
@@ -24,6 +23,7 @@ class NextKeyLockState {
   auto TryAcquire(LockAcquisitionParams params, LockScope upgrade_scope) -> LockAcquisitionResult;
   auto Release(LockScope scope, timestamp_t txn_ts, bool exclusive) -> std::vector<wid_t>;
   auto IsFree() const -> bool;
+  auto IsRangeLockFree() const -> bool;
 
   auto ToRawBytes() const -> std::vector<u8>;
   static auto FromRawBytes(std::span<const u8> payload) -> NextKeyLockState;
@@ -69,14 +69,8 @@ auto NextKeyLockState<LockState>::Release(LockScope scope, timestamp_t txn_ts, b
   }
 
   if (covers_range) {
-    auto range_workers = range_.Release(txn_ts, exclusive);
-    workers_to_wake.insert(workers_to_wake.end(), range_workers.begin(), range_workers.end());
-
-    if (covers_exact_key) {
-      std::sort(workers_to_wake.begin(), workers_to_wake.end());
-      const auto last = std::unique(workers_to_wake.begin(), workers_to_wake.end());
-      workers_to_wake.erase(last, workers_to_wake.end());
-    }
+    auto range_workers_to_wake = range_.Release(txn_ts, exclusive);
+    workers_to_wake.insert(workers_to_wake.end(), range_workers_to_wake.begin(), range_workers_to_wake.end());
   }
 
   return workers_to_wake;
@@ -85,6 +79,11 @@ auto NextKeyLockState<LockState>::Release(LockScope scope, timestamp_t txn_ts, b
 template <class LockState>
 auto NextKeyLockState<LockState>::IsFree() const -> bool {
   return exact_key_.IsFree() && range_.IsFree();
+}
+
+template <class LockState>
+auto NextKeyLockState<LockState>::IsRangeLockFree() const -> bool {
+  return range_.IsFree();
 }
 
 template <class LockState>

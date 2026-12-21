@@ -10,7 +10,6 @@
 
 #include <memory>
 #include <optional>
-#include <utility>
 #include <vector>
 
 namespace leanstore::transaction::svcc::inpage {
@@ -21,10 +20,9 @@ namespace leanstore::transaction::svcc::inpage {
 class PageLockState {
  public:
   enum class State : u8 {
-    IN_MEMORY,           // the page is in memory, its locks (if any) are in its table
-    EVICTED,             // the page is evicted, it holds no locks
-    EVICTED_WITH_LOCKS,  // the page is evicted, its locks are in the EvictedLockStore
-    RETIRED              // the page was merged away
+    IN_MEMORY,          // the page is in memory, its locks are in its table
+    EVICTED,            // the page is evicted, it holds no locks
+    EVICTED_WITH_LOCKS  // the page is evicted, its locks are in the EvictedLockStore
   };
 
   // Exclusive access to the state and the lock table, for as long as the guard lives.
@@ -32,16 +30,20 @@ class PageLockState {
    public:
     explicit Guard(PageLockState &owner);
 
-    auto IsInMemory() const -> bool;
-    auto IsEvictedWithLocks() const -> bool;
+    auto TryLockPage(PageLockAcquisitionParams params) -> LockAcquisitionStatus;
+    auto UnlockPage(PageLockReleaseParams params) -> std::vector<wid_t>;
 
-    auto TryLockPage(PageLockParams params,
-                     bool holds_intention_shared = false) -> std::pair<LockAcquisitionStatus, PageLockTable *>;
+    auto TryRelease(std::span<const u8> key, LockReleaseParams params) -> std::optional<std::vector<wid_t>>;
+    auto Release(std::span<const u8> key, LockReleaseParams params) -> std::vector<wid_t>;
 
-    auto UnlockPage(PageLockMode mode, timestamp_t txn_ts,
-                    bool restore_intention_shared = false) -> std::vector<wid_t>;
+    auto SplitInto(timestamp_t txn_ts, bool holds_shared, Guard &right, std::span<const u8> separator,
+                   const ComparisonLambda &cmp) -> std::vector<wid_t>;
 
     auto GetLockTableIfExists() -> PageLockTable *;
+    auto GetOrCreateLockTable() -> PageLockTable &;
+
+    auto IsInMemory() const -> bool;
+    auto IsEvictedWithLocks() const -> bool;
 
    private:
     PageLockState &owner_;
@@ -56,13 +58,11 @@ class PageLockState {
   auto Lock() -> Guard;
 
  private:
-  auto GetOrCreateLockTable() -> PageLockTable &;
-
   sync::HybridLatch latch_;
 
   State state_ = State::IN_MEMORY;
   std::unique_ptr<PageLockTable> table_;
-  std::optional<HierarchicalLock> page_lock_;
+  std::unique_ptr<HierarchicalLock> page_lock_;
 };
 
 // Implementation
@@ -77,41 +77,38 @@ inline auto PageLockState::Guard::IsEvictedWithLocks() const -> bool {
   return owner_.state_ == State::EVICTED_WITH_LOCKS;
 }
 
-inline auto PageLockState::Guard::TryLockPage(PageLockParams params, bool holds_intention_shared)
-  -> std::pair<LockAcquisitionStatus, PageLockTable *> {
-  if (!owner_.page_lock_) {
-    return {LockAcquisitionStatus::ACQUIRED, &owner_.GetOrCreateLockTable()};
-  }
-
-  const auto status = owner_.page_lock_->TryAcquire(params, holds_intention_shared);
-  if (status != LockAcquisitionStatus::ACQUIRED || !IsIntentionMode(params.wanted_lock_mode)) {
-    return {status, nullptr};
-  }
-  return {status, &owner_.GetOrCreateLockTable()};
+inline auto PageLockState::Guard::TryLockPage(PageLockAcquisitionParams params) -> LockAcquisitionStatus {
+  Ensure(owner_.page_lock_ != nullptr);
+  return owner_.page_lock_->TryAcquire(params);
 }
 
-inline auto PageLockState::Guard::UnlockPage(PageLockMode mode, timestamp_t txn_ts,
-                                             bool restore_intention_shared) -> std::vector<wid_t> {
-  if (!owner_.page_lock_) {
-    return {};
-  }
-  return owner_.page_lock_->Release(mode, txn_ts, restore_intention_shared);
+inline auto PageLockState::Guard::UnlockPage(PageLockReleaseParams params) -> std::vector<wid_t> {
+  Ensure(owner_.page_lock_ != nullptr);
+  return owner_.page_lock_->Release(params);
+}
+
+inline auto PageLockState::Guard::Release(std::span<const u8> key,
+                                          LockReleaseParams params) -> std::vector<wid_t> {
+  auto workers_to_wake = TryRelease(key, params);
+  Ensure(workers_to_wake.has_value());
+  return std::move(workers_to_wake).value();
 }
 
 inline auto PageLockState::Guard::GetLockTableIfExists() -> PageLockTable * {
-  return static_cast<PageLockTable *>(owner_.table_.get());
+  return owner_.table_.get();
 }
 
-inline auto PageLockState::GetOrCreateLockTable() -> PageLockTable & {
-  if (!table_) {
-    table_ = std::make_unique<PageLockTable>(!page_lock_.has_value());
+inline auto PageLockState::Guard::GetOrCreateLockTable() -> PageLockTable & {
+  if (!owner_.table_) {
+    owner_.table_ = std::make_unique<PageLockTable>();
   }
-  return *static_cast<PageLockTable *>(table_.get());
+
+  return *owner_.table_;
 }
 
 inline PageLockState::PageLockState() {
   if (IsHierarchicalLocking()) {
-    page_lock_ = HierarchicalLock();
+    page_lock_ = HierarchicalLock::Make();
   }
 }
 

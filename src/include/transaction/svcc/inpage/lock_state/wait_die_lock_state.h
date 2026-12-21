@@ -37,12 +37,13 @@ class WaitDieLockState {
   auto TryAcquire(LockPolicyParams params, bool holds_shared) -> LockAcquisitionStatus;
   auto Release(timestamp_t txn_ts, bool exclusive) -> std::vector<wid_t>;
   auto IsFree() const -> bool;
-  auto IsRangeLockFree() const -> bool;
 
   auto ToRawBytes() const -> std::vector<u8>;
   static auto FromRawBytes(std::span<const u8> payload) -> WaitDieLockState;
 
  private:
+  friend class WaitDieHierarchicalLock;
+
   auto TakeOwnership(timestamp_t txn_ts, LockMode mode) -> void;
   auto GetOldestOwnerTimestamp() const -> timestamp_t;
   auto UpgradeToExclusive(LockPolicyParams params) -> LockAcquisitionStatus;
@@ -67,10 +68,6 @@ inline auto WaitDieLockState::Release(timestamp_t txn_ts, [[maybe_unused]] bool 
 inline auto WaitDieLockState::IsFree() const -> bool {
   Ensure(owners_mode_ != LockMode::NONE || (owners_.IsEmpty() && waiters_.IsEmpty()));
   return owners_mode_ == LockMode::NONE;
-}
-
-inline auto WaitDieLockState::IsRangeLockFree() const -> bool {
-  return true;
 }
 
 }  // namespace leanstore::transaction::svcc::inpage

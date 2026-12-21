@@ -29,10 +29,10 @@ namespace leanstore::transaction {
 namespace {
 
 /* SVCC in-page locking: the lock lives in the leaf covering the key (or in the EvictedLockStore) */
-auto ReleaseInPageLock(timestamp_t txn_ts, const LockableTuple *tuple, pageid_t leaf_hint, bool exclusive,
-                       svcc::inpage::LockScope scope) -> std::vector<wid_t> {
+auto ReleaseInPageLock(const LockableTuple *tuple, pageid_t leaf_hint,
+                       svcc::inpage::LockReleaseParams params) -> std::vector<wid_t> {
   auto index = reinterpret_cast<storage::BTree *>(catalog[tuple->tree_id]);
-  return index->ReleaseInPageLock(txn_ts, {tuple->key, tuple->key_len}, leaf_hint, exclusive, scope);
+  return index->ReleaseInPageLock({tuple->key, tuple->key_len}, leaf_hint, params);
 }
 
 /* Undo a write: re-install the previous payload, or remove the key if it did not exist */

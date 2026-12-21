@@ -11,10 +11,12 @@
 
 #include "parallel_hashmap/phmap.h"
 
+#include <algorithm>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <variant>
 #include <vector>
 
@@ -36,25 +38,22 @@ class PageLockTable {
   using NoWaitNextKeyEntries = NextKeyEntries<NoWaitLockState>;
   using WaitDieNextKeyEntries = NextKeyEntries<WaitDieLockState>;
 
+  using AnyEntries = std::variant<NoWaitEntries, WaitDieEntries, NoWaitNextKeyEntries, WaitDieNextKeyEntries>;
+
  public:
-  explicit PageLockTable(bool is_next_key_locking);
+  PageLockTable();
 
   /* Acquires the asked components of the lock of key, created if absent */
   auto TryAcquire(std::span<const u8> key, LockAcquisitionParams params, LockScope upgrade_scope)
     -> LockAcquisitionResult;
 
-  /* Releases the components of scope of the lock of key, which must be held. Returns the waiters to wake up. */
-  auto Release(std::span<const u8> key, timestamp_t txn_ts, bool exclusive,
-               LockScope scope) -> std::vector<wid_t>;
-  /* Whether the lock of key is in the table */
-  auto Contains(std::span<const u8> key) const -> bool;
-
-  /* Releases them if the lock of key is in the table. Nullopt if key is absent */
-  auto TryRelease(std::span<const u8> key, timestamp_t txn_ts, bool exclusive,
-                  LockScope scope) -> std::optional<std::vector<wid_t>>;
+  /* Releases the components of scope of the lock of key, if it is in the table. Nullopt if key is absent */
+  auto TryRelease(std::span<const u8> key, LockReleaseParams params) -> std::optional<std::vector<wid_t>>;
 
   /* Leaf split: hand the locks of every key > separator over to the new right sibling */
-  void MoveLocksAboveInto(std::span<const u8> separator, const ComparisonLambda &cmp, PageLockTable &right);
+  template <class LeftFn, class RightFn>
+  void MoveLocksAboveInto(std::span<const u8> separator, const ComparisonLambda &cmp, PageLockTable &right,
+                          LeftFn &&on_left, RightFn &&on_right);
   /* Leaf merge of this (left) leaf into right: move every held lock to right lock table */
   void MergeInto(PageLockTable &right);
 
@@ -66,50 +65,59 @@ class PageLockTable {
   void AddLock(std::span<const u8> key, std::span<const u8> state);
 
   auto IsEmpty() const -> bool;
+  /* Whether nobody holds for the range of the lock of key */
+  auto IsRangeLockFree(std::span<const u8> key) const -> bool;
 
  private:
   static auto AsKey(std::span<const u8> key) -> std::string_view;
+  static auto CompareKeys(std::string_view lhs, std::string_view rhs, const ComparisonLambda &cmp) -> int;
 
-  std::variant<NoWaitEntries, WaitDieEntries, NoWaitNextKeyEntries, WaitDieNextKeyEntries> entries_;
+  AnyEntries entries_;
 };
 
 // Implementation
-inline PageLockTable::PageLockTable(bool is_next_key_locking) {
-  const bool is_nowait = IsNoWait();
-
-  if (!is_next_key_locking) {
-    if (is_nowait) {
-      entries_.emplace<NoWaitEntries>();
+inline PageLockTable::PageLockTable() {
+  if (IsNextKeyLocking()) {
+    if (IsNoWait()) {
+      entries_.emplace<NoWaitNextKeyEntries>();
     } else {
-      entries_.emplace<WaitDieEntries>();
+      entries_.emplace<WaitDieNextKeyEntries>();
     }
+
     return;
   }
 
-  if (is_nowait) {
-    entries_.emplace<NoWaitNextKeyEntries>();
+  if (IsNoWait()) {
+    entries_.emplace<NoWaitEntries>();
   } else {
-    entries_.emplace<WaitDieNextKeyEntries>();
+    entries_.emplace<WaitDieEntries>();
   }
 }
 
-inline auto PageLockTable::Release(std::span<const u8> key, timestamp_t txn_ts, bool exclusive, LockScope scope)
-  -> std::vector<wid_t> {
-  auto workers_to_wake = TryRelease(key, txn_ts, exclusive, scope);
-  Ensure(workers_to_wake.has_value());
-  return std::move(workers_to_wake).value();
-}
+template <class LeftFn, class RightFn>
+void PageLockTable::MoveLocksAboveInto(std::span<const u8> separator, const ComparisonLambda &cmp,
+                                      PageLockTable &right, LeftFn &&on_left, RightFn &&on_right) {
+  auto separator_view = AsKey(separator);
 
-inline auto PageLockTable::AsKey(std::span<const u8> key) -> std::string_view {
-  return {reinterpret_cast<const char *>(key.data()), key.size()};
-}
+  std::visit(
+    [&](auto &entries) {
+      auto &right_entries = std::get<std::decay_t<decltype(entries)>>(right.entries_);
 
-inline auto PageLockTable::Contains(std::span<const u8> key) const -> bool {
-  return std::visit([&](const auto &entries) { return entries.contains(AsKey(key)); }, entries_);
-}
+      for (auto it = entries.begin(); it != entries.end();) {
+        auto next = std::next(it);
 
-inline auto PageLockTable::IsEmpty() const -> bool {
-  return std::visit([](const auto &entries) { return entries.empty(); }, entries_);
+        if (CompareKeys(it->first, separator_view, cmp) > 0) {
+          on_right(it->second);
+          auto result = right_entries.insert(entries.extract(it));
+          Ensure(result.inserted);
+        } else {
+          on_left(it->second);
+        }
+
+        it = next;
+      }
+    },
+    entries_);
 }
 
 template <typename Fn>
@@ -123,6 +131,28 @@ void PageLockTable::ForEachHeldLock(Fn &&fn) const {
       }
     },
     entries_);
+}
+
+inline auto PageLockTable::IsEmpty() const -> bool {
+  return std::visit([](const auto &entries) { return entries.empty(); }, entries_);
+}
+
+inline auto PageLockTable::AsKey(std::span<const u8> key) -> std::string_view {
+  return {reinterpret_cast<const char *>(key.data()), key.size()};
+}
+
+inline auto PageLockTable::CompareKeys(std::string_view lhs, std::string_view rhs,
+                                      const ComparisonLambda &cmp) -> int {
+  auto ret = cmp.func(lhs.data(), rhs.data(), std::min(lhs.size(), rhs.size()));
+  if (ret != 0) {
+    return ret;
+  }
+
+  if (lhs.size() == rhs.size()) {
+    return 0;
+  }
+
+  return (lhs.size() < rhs.size()) ? -1 : 1;
 }
 
 }  // namespace leanstore::transaction::svcc::inpage

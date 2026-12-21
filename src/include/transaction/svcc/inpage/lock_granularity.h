@@ -59,6 +59,11 @@ struct LockAcquisitionParams {
   LockScope scope;
 };
 
+struct LockReleaseParams {
+  LockPolicyParams policy;
+  LockScope scope;
+};
+
 struct LockAcquisitionResult {
   LockAcquisitionStatus status;
   LockScope scope;

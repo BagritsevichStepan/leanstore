@@ -5,6 +5,7 @@
 #include "transaction/svcc/inpage/lock_policy.h"
 
 #include <cstring>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -19,7 +20,8 @@ class NoWaitLockState {
   auto TryAcquire(LockPolicyParams params, bool holds_shared) -> LockAcquisitionStatus;
   auto Release(timestamp_t txn_ts, bool exclusive) -> std::vector<wid_t>;
   auto IsFree() const -> bool;
-  auto IsRangeLockFree() const -> bool;
+
+  auto GetExclusiveOwnerIfAny() const -> std::optional<wid_t>;
 
   auto ToRawBytes() const -> std::vector<u8>;
   static auto FromRawBytes(std::span<const u8> payload) -> NoWaitLockState;
@@ -66,10 +68,6 @@ inline auto NoWaitLockState::IsFree() const -> bool {
   return word_ == 0;
 }
 
-inline auto NoWaitLockState::IsRangeLockFree() const -> bool {
-  return true;
-}
-
 inline auto NoWaitLockState::TryAcquireShared(u16 owner_id) -> bool {
   if (IsOwnedExclusively() && !IsOwnedExclusivelyBy(owner_id)) {
     return false;
@@ -103,6 +101,13 @@ inline auto NoWaitLockState::TryAcquireExclusive(u16 owner_id, bool holds_shared
 
 inline auto NoWaitLockState::IsOwnedExclusively() const -> bool {
   return GetExclusiveOwnerId() != NO_EXCLUSIVE_OWNER;
+}
+
+inline auto NoWaitLockState::GetExclusiveOwnerIfAny() const -> std::optional<wid_t> {
+  if (!IsOwnedExclusively()) {
+    return std::nullopt;
+  }
+  return static_cast<wid_t>(GetExclusiveOwnerId() - 1);
 }
 
 inline auto NoWaitLockState::IsOwnedExclusivelyBy(u16 owner_id) const -> bool {

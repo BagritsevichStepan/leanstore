@@ -15,19 +15,6 @@ inline constexpr bool IS_NEXT_KEY_LOCK_STATE = false;
 template <typename LockState>
 inline constexpr bool IS_NEXT_KEY_LOCK_STATE<NextKeyLockState<LockState>> = true;
 
-auto CompareKeys(std::string_view lhs, std::string_view rhs, const ComparisonLambda &cmp) -> int {
-  auto ret = cmp.func(lhs.data(), rhs.data(), std::min(lhs.size(), rhs.size()));
-  if (ret != 0) {
-    return ret;
-  }
-
-  if (lhs.size() == rhs.size()) {
-    return 0;
-  }
-
-  return (lhs.size() < rhs.size()) ? -1 : 1;
-}
-
 }  // namespace
 
 auto PageLockTable::TryAcquire(std::span<const u8> key, LockAcquisitionParams params, LockScope upgrade_scope)
@@ -63,8 +50,8 @@ auto PageLockTable::TryAcquire(std::span<const u8> key, LockAcquisitionParams pa
     entries_);
 }
 
-auto PageLockTable::TryRelease(std::span<const u8> key, timestamp_t txn_ts, bool exclusive, LockScope scope)
-  -> std::optional<std::vector<wid_t>> {
+auto PageLockTable::TryRelease(std::span<const u8> key,
+                               LockReleaseParams params) -> std::optional<std::vector<wid_t>> {
   auto key_view = AsKey(key);
 
   return std::visit(
@@ -79,10 +66,10 @@ auto PageLockTable::TryRelease(std::span<const u8> key, timestamp_t txn_ts, bool
       std::vector<wid_t> workers_to_wake;
 
       if constexpr (IS_NEXT_KEY_LOCK_STATE<LockState>) {
-        workers_to_wake = lock->second.Release(scope, txn_ts, exclusive);
+        workers_to_wake = lock->second.Release(params.scope, params.policy.txn_ts, params.policy.exclusive);
       } else {
-        Ensure(scope == LockScope(true, false));
-        workers_to_wake = lock->second.Release(txn_ts, exclusive);
+        Ensure(params.scope == LockScope(true, false));
+        workers_to_wake = lock->second.Release(params.policy.txn_ts, params.policy.exclusive);
       }
 
       if (lock->second.IsFree()) {
@@ -90,28 +77,6 @@ auto PageLockTable::TryRelease(std::span<const u8> key, timestamp_t txn_ts, bool
       }
 
       return workers_to_wake;
-    },
-    entries_);
-}
-
-void PageLockTable::MoveLocksAboveInto(std::span<const u8> separator, const ComparisonLambda &cmp,
-                                       PageLockTable &right) {
-  auto separator_view = AsKey(separator);
-
-  std::visit(
-    [&](auto &entries) {
-      auto &right_entries = std::get<std::decay_t<decltype(entries)>>(right.entries_);
-
-      for (auto it = entries.begin(); it != entries.end();) {
-        auto next = std::next(it);
-
-        if (CompareKeys(it->first, separator_view, cmp) > 0) {
-          auto result = right_entries.insert(entries.extract(it));
-          Ensure(result.inserted);
-        }
-
-        it = next;
-      }
     },
     entries_);
 }
@@ -139,6 +104,23 @@ void PageLockTable::AddLock(std::span<const u8> key, std::span<const u8> state) 
 
       auto result = entries.try_emplace(std::string(AsKey(key)), std::move(lock));
       Ensure(result.second);
+    },
+    entries_);
+}
+
+auto PageLockTable::IsRangeLockFree(std::span<const u8> key) const -> bool {
+  auto key_view = AsKey(key);
+
+  return std::visit(
+    [&](const auto &entries) {
+      using LockState = typename std::decay_t<decltype(entries)>::mapped_type;
+
+      if constexpr (IS_NEXT_KEY_LOCK_STATE<LockState>) {
+        const auto lock = entries.find(key_view);
+        return (lock == entries.end()) || lock->second.IsRangeLockFree();
+      }
+
+      return false;
     },
     entries_);
 }

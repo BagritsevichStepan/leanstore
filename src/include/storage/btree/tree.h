@@ -54,8 +54,8 @@ class BTree : public KVInterface {
 
   /* SVCC in-page locking: release a lock the running transaction holds on key.
      Releases the lock of key, held by txn_ts, and returns the waiters to wake up */
-  auto ReleaseInPageLock(timestamp_t txn_ts, std::span<const u8> key, pageid_t leaf_hint, bool exclusive,
-                         transaction::svcc::inpage::LockScope scope) -> std::vector<wid_t>;
+  auto ReleaseInPageLock(std::span<const u8> key, pageid_t leaf_hint,
+                         transaction::svcc::inpage::LockReleaseParams params) -> std::vector<wid_t>;
 
   /* API for system trees only. Consumes and removes the records matching `matches` in ascending order */
   auto ExtractAscending(std::span<u8> key, const KeyPredicateFunc &matches, const ConsumeRecordFunc &consume)

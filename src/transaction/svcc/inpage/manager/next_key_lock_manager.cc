@@ -51,8 +51,8 @@ auto NextKeyLockManager::TryLock(const LockableTuple *key, pageid_t page_id, Loc
   return result.status;
 }
 
-void NextKeyLockManager::ReleaseAllLocks(timestamp_t txn_ts, [[maybe_unused]] wid_t worker_id,
-                                         const UndoFn &undo_cb, const ReleaseLockFn &release_lock_cb) {
+void NextKeyLockManager::ReleaseAllLocks(timestamp_t txn_ts, wid_t worker_id, const UndoFn &undo_cb,
+                                         const ReleaseLockFn &release_lock_cb) {
   for (const auto &[key, held_lock] : held_keys) {
     if (held_lock.exclusive.CoversExactKey()) {
       undo_cb(key, held_lock.undo_payload);
@@ -61,11 +61,11 @@ void NextKeyLockManager::ReleaseAllLocks(timestamp_t txn_ts, [[maybe_unused]] wi
 
   for (const auto &[key, held_lock] : held_keys) {
     if (!held_lock.shared.IsEmpty()) {
-      WakeWaiters(release_lock_cb(txn_ts, key, held_lock.page_hint, false, held_lock.shared));
+      WakeWaiters(release_lock_cb(key, held_lock.page_hint, {{worker_id, txn_ts, false}, held_lock.shared}));
     }
 
     if (!held_lock.exclusive.IsEmpty()) {
-      WakeWaiters(release_lock_cb(txn_ts, key, held_lock.page_hint, true, held_lock.exclusive));
+      WakeWaiters(release_lock_cb(key, held_lock.page_hint, {{worker_id, txn_ts, true}, held_lock.exclusive}));
     }
   }
 

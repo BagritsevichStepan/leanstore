@@ -25,8 +25,8 @@ class InPageLockManager {
   /* Re-installs the pre-image of one write of the transaction */
   using UndoFn = std::function<void(const LockableTuple *key, std::span<const u8> undo_payload)>;
   /* Releases one lock of the transaction and returns the workers to wake up */
-  using ReleaseLockFn = std::function<std::vector<wid_t>(timestamp_t txn_ts, const LockableTuple *key,
-                                                         pageid_t page_id, bool exclusive, LockScope scope)>;
+  using ReleaseLockFn =
+    std::function<std::vector<wid_t>(const LockableTuple *key, pageid_t page_id, LockReleaseParams params)>;
 
   InPageLockManager() = default;
   virtual ~InPageLockManager() = default;
@@ -40,6 +40,9 @@ class InPageLockManager {
   virtual void ReleaseAllLocks(timestamp_t txn_ts, wid_t worker_id, const UndoFn &undo_cb,
                                const ReleaseLockFn &release_lock_cb) = 0;
 
+  virtual auto SplitPageLock(pageid_t split_page_id, pageid_t new_right_page_id) -> bool = 0;
+
+  void WakeWaiters(std::span<const wid_t> workers);
   void WaitUntilGranted(wid_t worker_id);
 
   virtual auto EmptyLocalSet() -> bool = 0;
@@ -50,8 +53,6 @@ class InPageLockManager {
 
   /* Copies tuple into the arena of the running transaction */
   static auto CopyTuple(const LockableTuple &tuple) -> const LockableTuple *;
-
-  void WakeWaiters(std::span<const wid_t> workers);
 
   static thread_local inline detail::TxnArena arena;
 

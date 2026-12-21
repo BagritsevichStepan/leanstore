@@ -15,6 +15,8 @@ class HierarchicalLockManager : public InPageLockManager {
   void ReleaseAllLocks(timestamp_t txn_ts, wid_t worker_id, const UndoFn &undo_cb,
                        const ReleaseLockFn &release_lock_cb) override;
 
+  auto SplitPageLock(pageid_t split_page_id, pageid_t new_right_page_id) -> bool override;
+
   auto EmptyLocalSet() -> bool override;
 
  private:
@@ -28,28 +30,35 @@ class HierarchicalLockManager : public InPageLockManager {
   using WriteLocks = phmap::flat_hash_map<const LockableTuple *, HeldWriteLock, LockableTuple::HashPtr,
                                           LockableTuple::EqualPtr>;
 
-  auto TryLockPage(leng_t tree_id, pageid_t page_id, PageLockMode held_page_lock, LockAcquisitionParams params,
+  auto TryLockPage(pageid_t page_id, LockPolicyParams params,
                    PageLockState::Guard &page_guard) -> LockAcquisitionStatus;
 
-  auto TryLockKey(const LockableTuple *key, pageid_t page_id, size_t hash, PageLockMode held_page_lock,
-                  ReadLocks::iterator read_lock_it, LockAcquisitionParams params, std::span<u8> undo_payload,
+  auto TryLockKey(const LockableTuple *key, size_t hash, ReadLocks::iterator read_lock_it, pageid_t page_id,
+                  bool holds_page_lock, LockAcquisitionParams params, std::span<u8> undo_payload,
                   PageLockState::Guard &page_guard) -> LockAcquisitionStatus;
 
-  auto MakeCoarsePageLockParams(leng_t tree_id, PageLockMode wanted_page_lock, PageLockMode held_page_lock,
-                                LockPolicyParams policy, PageLockState::Guard &page_guard) -> PageLockParams;
-
-  void ReleaseAllPageLocks(timestamp_t txn_ts);
-
-  void AddGrantedLock(ReadLocks::iterator read_lock_it, const LockableTuple *key, size_t hash, pageid_t page_id,
+  void AddGrantedLock(const LockableTuple *key, size_t hash, ReadLocks::iterator read_lock_it, pageid_t page_id,
                       bool exclusive, std::span<u8> undo_payload);
 
-  static thread_local inline bool holds_pending_page_lock{false};
+  void ReleaseAllPageLocks(timestamp_t txn_ts, wid_t worker_id);
+
   static thread_local inline ReadLocks read_locks;
   static thread_local inline WriteLocks write_locks;
-  static thread_local inline phmap::flat_hash_map<pageid_t, PageLockMode> held_page_locks;
+  static thread_local inline phmap::flat_hash_set<pageid_t> held_page_locks;
+  /* The intention of the key this worker waits for is already taken: its retry must not take it again */
+  static thread_local inline bool holds_pending_page_lock = false;
 };
 
 // Implementation
+inline auto HierarchicalLockManager::SplitPageLock(pageid_t split_page_id, pageid_t new_right_page_id) -> bool {
+  if (!held_page_locks.contains(split_page_id)) {
+    return false;
+  }
+
+  held_page_locks.insert(new_right_page_id);
+  return true;
+}
+
 inline auto HierarchicalLockManager::EmptyLocalSet() -> bool {
   return read_locks.empty() && write_locks.empty() && held_page_locks.empty();
 }

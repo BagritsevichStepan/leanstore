@@ -5,6 +5,7 @@
 #include "leanstore/env.h"
 #include "storage/blob/blob_manager.h"
 #include "transaction/svcc/inpage/evicted_lock_store.h"
+#include "transaction/svcc/inpage/manager/inpage_lock_manager.h"
 #include "transaction/svcc/inpage/page_lock_state.h"
 #include "transaction/transaction.h"
 
@@ -18,6 +19,9 @@ using leanstore::sync::ExclusiveGuard;
 using leanstore::sync::OptimisticGuard;
 using leanstore::sync::SharedGuard;
 using leanstore::transaction::Transaction;
+using leanstore::transaction::svcc::inpage::IsHierarchicalLocking;
+using leanstore::transaction::svcc::inpage::IsNextKeyLocking;
+using leanstore::transaction::svcc::inpage::PageLockState;
 
 namespace leanstore::storage {
 
@@ -142,16 +146,30 @@ void BTree::TrySplit(ExclusiveGuard<BTreeNode> &&parent, ExclusiveGuard<BTreeNod
     parent                          = std::move(new_root);
   }
 
+  const bool node_is_inner = node->IsInner();
+
   // split & retrieve new separator
   assert(parent->IsInner());
   auto sep_info = node->FindSeparator(cmp_lambda_);
+
+  if (!node_is_inner && IsSvccInPageLock() && IsNextKeyLocking() && sep_info.is_truncated) {
+    auto node_locks = buffer_->BufferFramePage(node.PageID()).lock_state->Lock();
+    auto *lock_table = node_locks.GetLockTableIfExists();
+
+    const leng_t right_pos = sep_info.slot + 1;
+    const u32 right_key_len = node->GetFullKeyOrUpperFenceLength(right_pos);
+    u8 right_key[right_key_len];
+    node->GetFullKeyOrUpperFence(right_pos, right_key_len, right_key);
+
+    if (lock_table != nullptr && !lock_table->IsRangeLockFree({right_key, right_key_len})) {
+      sep_info = node->GetFullSeparator(sep_info.slot);
+    }
+  }
+
   u8 sep_key[sep_info.len];
   node->GetSeparatorKey(sep_key, sep_info);
 
   if (parent->HasSpaceForKV(sep_info.len, sizeof(pageid_t))) {
-    // A split never changes the kind of the node
-    const bool node_is_inner = node->IsInner();
-
     // alloc a new child page
     ExclusiveGuard<BTreeNode> new_child(buffer_, buffer_->AllocPage(system_));
     new (new_child.Ptr()) storage::BTreeNode(!node_is_inner);
@@ -167,12 +185,19 @@ void BTree::TrySplit(ExclusiveGuard<BTreeNode> &&parent, ExclusiveGuard<BTreeNod
 
     // SVCC in-page: the locks of the keys that moved to the new leaf move along
     if (IsSvccInPageLock() && !node_is_inner) {
-      auto left_locks = buffer_->BufferFramePage(node.PageID()).lock_state->Lock();
-      auto right_locks = buffer_->BufferFramePage(new_child.PageID()).lock_state->Lock();
-      auto left_table = left_locks.GetLockTableIfExists();
-      if (left_table != nullptr && !left_table->IsEmpty()) {
-        left_table->MoveLocksAboveInto({sep_key, sep_info.len}, cmp_lambda_, right_locks.GetOrCreateLockTable());
+      auto &txn = transaction::Transaction::active_txn;
+      auto *lock_manager = txn.InPageLockManager();
+      const bool holds_page_lock = lock_manager->SplitPageLock(node.PageID(), new_child.PageID());
+
+      std::vector<wid_t> workers_to_wake;
+      {
+        auto left_locks = buffer_->BufferFramePage(node.PageID()).lock_state->Lock();
+        auto right_locks = buffer_->BufferFramePage(new_child.PageID()).lock_state->Lock();
+        workers_to_wake = left_locks.SplitInto(txn.start_ts, holds_page_lock, right_locks,
+                                               {sep_key, sep_info.len}, cmp_lambda_);
       }
+      
+      lock_manager->WakeWaiters(workers_to_wake);
     }
 
     // -------------------------------------------------------------------------------------
@@ -315,7 +340,10 @@ void BTree::EnsureUnderfullInnersForMerge(BTreeNode *to_merge, std::span<u8> rep
 
 auto BTree::InsertIntoLeaf(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<BTreeNode> &node, std::span<u8> key,
                            std::span<const u8> payload) -> OpResult {
-  if (!node->HasSpaceForKV(key.size(), payload.size())) { return OpResult::NEED_SPLIT; }
+  const bool lock_before_space_check = IsSvccInPageLock() && IsHierarchicalLocking();
+  if (!lock_before_space_check && !node->HasSpaceForKV(key.size(), payload.size())) {
+    return OpResult::NEED_SPLIT;
+  }
 
   /* Check if current key exists or not */
   bool found;
@@ -334,6 +362,10 @@ auto BTree::InsertIntoLeaf(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<B
 
   if (IsSvccInPageLock() && !node.TryLockInsert(metadata_slotid_, key, pos)) {
     return OpResult::ABORT_TX;
+  }
+
+  if (lock_before_space_check && !node->HasSpaceForKV(key.size(), payload.size())) {
+    return OpResult::NEED_SPLIT;
   }
 
   /* Leaf node has enough space -> only latch leaf node */
@@ -356,9 +388,13 @@ auto BTree::InsertIntoLeaf(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<B
 auto BTree::UpdateLeafEntry(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<BTreeNode> &node, u16 slot_id,
                             std::span<u8> key, std::span<const u8> payload, const AccessPayloadFunc &func) -> OpResult {
   auto curr_payload = node->GetPayload(slot_id);
-  if (payload.size() > curr_payload.size() && !node->HasSpaceForKV(key.size(), payload.size() - curr_payload.size())) {
+
+  const bool lock_before_space_check = IsSvccInPageLock() && IsHierarchicalLocking();
+  if (!lock_before_space_check && payload.size() > curr_payload.size() &&
+      !node->HasSpaceForKV(key.size(), payload.size() - curr_payload.size())) {
     return OpResult::NEED_SPLIT;
   }
+
   // SVCC
   auto tuple_ts = node->GetTimestamp(slot_id);
   node.ValidateOrRestart(false);
@@ -369,6 +405,11 @@ auto BTree::UpdateLeafEntry(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<
 
   if (IsSvccInPageLock() && !node.TryLockUpdate(metadata_slotid_, curr_payload, key)) {
     return OpResult::ABORT_TX;
+  }
+
+  if (lock_before_space_check && payload.size() > curr_payload.size() &&
+      !node->HasSpaceForKV(key.size(), payload.size() - curr_payload.size())) {
+    return OpResult::NEED_SPLIT;
   }
 
   // only lock leaf
@@ -1035,18 +1076,17 @@ void BTree::UpdateTimestamp(std::span<u8> key, timestamp_t commit_ts) {
   }
 }
 
-auto BTree::ReleaseInPageLock(timestamp_t txn_ts, std::span<const u8> key, pageid_t leaf_hint, bool exclusive)
-  -> std::vector<wid_t> {
+auto BTree::ReleaseInPageLock(std::span<const u8> key, pageid_t leaf_hint,
+                              transaction::svcc::inpage::LockReleaseParams params) -> std::vector<wid_t> {
   // 1. Fast path: the lock is still in the table of the hint leaf. A held lock is in exactly one table,
-  // so finding the key there means it is ours. Absent => split/merge/eviction moved it away
+  // so finding the key there means it is ours. Absent => split/merge moved it away
   auto hint_lock_state = buffer_->BufferFramePage(leaf_hint).lock_state.get();
   Ensure(hint_lock_state != nullptr);
 
   {
     auto guard = hint_lock_state->Lock();
-    auto table = guard.IsInMemory() ? guard.GetLockTableIfExists() : nullptr;
-    if (table != nullptr) {
-      auto workers_to_wake = table->TryRelease(key, txn_ts, exclusive);
+    if (guard.IsInMemory()) {
+      auto workers_to_wake = guard.TryRelease(key, params);
       if (workers_to_wake.has_value()) {
         return std::move(workers_to_wake).value();
       }
@@ -1076,11 +1116,11 @@ auto BTree::ReleaseInPageLock(timestamp_t txn_ts, std::span<const u8> key, pagei
         auto guard = lock_state->Lock();
         parent.ValidateOrRestart(true);
         if (guard.IsInMemory()) {
-          return guard.GetLockTable().Release(key, txn_ts, exclusive);
+          return guard.Release(key, params);
         }
 
         Ensure(guard.IsEvictedWithLocks());
-        return buffer_->EvictedLocks().Release(child, key, txn_ts, exclusive);
+        return buffer_->EvictedLocks().Release(child, key, params.policy.txn_ts, params.policy.exclusive);
       }
     } catch (const sync::RestartException &) {}
   }
