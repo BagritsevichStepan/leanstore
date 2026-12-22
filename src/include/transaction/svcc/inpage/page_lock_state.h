@@ -4,6 +4,7 @@
 #include "common/typedefs.h"
 #include "sync/hybrid_guard.h"
 #include "sync/hybrid_latch.h"
+#include "transaction/svcc/inpage/lock_granularity.h"
 #include "transaction/svcc/inpage/page_lock/hierarchical_lock.h"
 #include "transaction/svcc/inpage/page_lock/page_lock_mode.h"
 #include "transaction/svcc/inpage/page_lock_table.h"
@@ -55,7 +56,7 @@ class PageLockState {
     sync::HybridGuard guard_;
   };
 
-  PageLockState();
+  PageLockState() = default;
 
   PageLockState(const PageLockState &) = delete;
   auto operator=(const PageLockState &) -> PageLockState & = delete;
@@ -73,7 +74,7 @@ class PageLockState {
 
   State state_ = State::IN_MEMORY;
   std::unique_ptr<PageLockTable> table_;
-  std::unique_ptr<HierarchicalLock> page_lock_;
+  HierarchicalLock page_lock_;
 };
 
 // Implementation
@@ -89,13 +90,13 @@ inline auto PageLockState::Guard::IsEvictedWithLocks() const -> bool {
 }
 
 inline auto PageLockState::Guard::TryLockPage(const PageLockAcquisitionParams &params) -> LockAcquisitionStatus {
-  Ensure(owner_.page_lock_ != nullptr);
-  return owner_.page_lock_->TryAcquire(params);
+  Ensure(IsHierarchicalLocking());
+  return owner_.page_lock_.TryAcquire(params);
 }
 
 inline auto PageLockState::Guard::UnlockPage(PageLockReleaseParams params) -> std::vector<wid_t> {
-  Ensure(owner_.page_lock_ != nullptr);
-  return owner_.page_lock_->Release(params);
+  Ensure(IsHierarchicalLocking());
+  return owner_.page_lock_.Release(params);
 }
 
 inline auto PageLockState::Guard::Release(std::span<const u8> key,
@@ -115,12 +116,6 @@ inline auto PageLockState::Guard::GetOrCreateLockTable() -> PageLockTable & {
   }
 
   return *owner_.table_;
-}
-
-inline PageLockState::PageLockState() {
-  if (IsHierarchicalLocking()) {
-    page_lock_ = HierarchicalLock::Make();
-  }
 }
 
 inline auto PageLockState::Lock() -> Guard {

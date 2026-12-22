@@ -12,14 +12,16 @@ namespace leanstore::transaction::svcc::inpage {
  * @brief Returns true if the locking granularity is hierarchical
  */
 inline auto IsHierarchicalLocking() -> bool {
-  return FLAGS_txn_inpage_lock_granularity == "hierarchical";
+  static const bool is_hierarchical = FLAGS_txn_inpage_lock_granularity == "hierarchical";
+  return is_hierarchical;
 }
 
 /**
  * @brief Returns true if the locking granularity is next-key
  */
 inline auto IsNextKeyLocking() -> bool {
-  return FLAGS_txn_inpage_lock_granularity == "nextkey";
+  static const bool is_next_key = FLAGS_txn_inpage_lock_granularity == "nextkey";
+  return is_next_key;
 }
 
 /**

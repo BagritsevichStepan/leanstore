@@ -132,22 +132,20 @@ auto WaitDieHierarchicalLock::GetOldestOwnerTimestamp() const -> timestamp_t {
   return owners_.Front().ts;
 }
 
-auto WaitDieHierarchicalLock::MergeInto(HierarchicalLock &right) -> std::vector<wid_t> {
-  auto &right_lock = static_cast<WaitDieHierarchicalLock &>(right);
-
+auto WaitDieHierarchicalLock::MergeInto(WaitDieHierarchicalLock &right) -> std::vector<wid_t> {
   owners_.ForEach([&](const PageOwnerNode &owner) {
-    auto &right_owner = right_lock.owners_.GetOrInsert({owner.ts});
+    auto &right_owner = right.owners_.GetOrInsert({owner.ts});
     right_owner.intention_exclusive_count += owner.intention_exclusive_count;
     right_owner.holds_shared |= owner.holds_shared;
   });
 
   auto workers_to_wake = GetWaiters();
-  const auto right_workers_to_wake = right_lock.GetWaiters();
+  const auto right_workers_to_wake = right.GetWaiters();
   workers_to_wake.insert(workers_to_wake.end(), right_workers_to_wake.begin(), right_workers_to_wake.end());
 
   owners_ = {};
   waiters_ = {};
-  right_lock.waiters_ = {};
+  right.waiters_ = {};
 
   return workers_to_wake;
 }

@@ -3,8 +3,9 @@
 #include "common/exceptions.h"
 #include "common/typedefs.h"
 #include "transaction/svcc/inpage/detail/timestamp_sorted_list.h"
+#include "transaction/svcc/inpage/lock_policy.h"
 #include "transaction/svcc/inpage/lock_state/wait_die_lock_state.h"
-#include "transaction/svcc/inpage/page_lock/hierarchical_lock.h"
+#include "transaction/svcc/inpage/page_lock/page_lock_mode.h"
 
 #include <vector>
 
@@ -27,26 +28,25 @@ struct PageWaiterNode {
 /**
  * @brief Hierarchical page lock, Wait-Die: a worker older than the holders waits for them, a younger one dies.
  */
-class WaitDieHierarchicalLock : public HierarchicalLock {
+class WaitDieHierarchicalLock {
  public:
   WaitDieHierarchicalLock() = default;
   WaitDieHierarchicalLock(timestamp_t txn_ts, bool holds_shared);
 
-  auto TryAcquire(const PageLockAcquisitionParams &params) -> LockAcquisitionStatus override;
-  auto Release(PageLockReleaseParams params) -> std::vector<wid_t> override;
+  auto TryAcquire(const PageLockAcquisitionParams &params) -> LockAcquisitionStatus;
+  auto Release(PageLockReleaseParams params) -> std::vector<wid_t>;
 
-  auto HasForeignCoarseLock(timestamp_t txn_ts, bool own_shared) const -> bool override;
-  
-  auto GetWaiters() const -> std::vector<wid_t> override;
-  
-  auto MergeInto(HierarchicalLock &right) -> std::vector<wid_t> override;
+  auto HasForeignCoarseLock(timestamp_t txn_ts, bool own_shared) const -> bool;
+  auto HasForeignIntentionExclusiveLock(timestamp_t txn_ts, wid_t worker_id) const -> bool;
+
+  auto GetWaiters() const -> std::vector<wid_t>;
+
+  auto MergeInto(WaitDieHierarchicalLock &right) -> std::vector<wid_t>;
 
   /* Leaf split: counts into this lock the intentions that the lock of one key of its page holds above it */
   void AddIntentionsOfKeyLock(const WaitDieLockState &key_lock);
 
  private:
-  auto HasForeignIntentionExclusiveLock(timestamp_t txn_ts, wid_t worker_id) const -> bool override;
-
   void AddIntentionExclusive(timestamp_t txn_ts);
 
   auto WakeWaitersToRetry() -> std::vector<wid_t>;

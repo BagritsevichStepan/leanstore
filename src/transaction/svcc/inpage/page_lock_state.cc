@@ -5,7 +5,7 @@
 namespace leanstore::transaction::svcc::inpage {
 
 auto PageLockState::Guard::UnlockPageIntention(LockPolicyParams policy) -> std::vector<wid_t> {
-  if (!policy.exclusive || owner_.page_lock_ == nullptr) {
+  if (!policy.exclusive || !IsHierarchicalLocking()) {
     return {};
   }
 
@@ -35,7 +35,7 @@ auto PageLockState::Guard::SplitInto(timestamp_t txn_ts, bool holds_shared, Guar
                                      const ComparisonLambda &cmp) -> std::vector<wid_t> {
   auto *table = GetLockTableIfExists();
 
-  if (!owner_.page_lock_) {
+  if (!IsHierarchicalLocking()) {
     if (table != nullptr) {
       table->MoveLocksAboveInto(
         separator, cmp, right.GetOrCreateLockTable(), [](const auto &) {}, [](const auto &) {});
@@ -43,22 +43,22 @@ auto PageLockState::Guard::SplitInto(timestamp_t txn_ts, bool holds_shared, Guar
     return {};
   }
 
-  Ensure(!owner_.page_lock_->HasForeignCoarseLock(txn_ts, holds_shared));
+  auto &left_lock = owner_.page_lock_;
+  auto &right_lock = right.owner_.page_lock_;
 
-  auto left_lock = HierarchicalLock::Make(txn_ts, holds_shared);
-  auto right_lock = HierarchicalLock::Make(txn_ts, holds_shared);
+  Ensure(!left_lock.HasForeignCoarseLock(txn_ts, holds_shared));
+
+  auto workers_to_wake = left_lock.GetWaiters();
+
+  left_lock.Reset(txn_ts, holds_shared);
+  right_lock.Reset(txn_ts, holds_shared);
 
   if (table != nullptr) {
     table->MoveLocksAboveInto(
       separator, cmp, right.GetOrCreateLockTable(),
-      [&](const auto &key_lock) { left_lock->AddIntentionsOfKeyLock(key_lock); },
-      [&](const auto &key_lock) { right_lock->AddIntentionsOfKeyLock(key_lock); });
+      [&](const auto &key_lock) { left_lock.AddIntentionsOfKeyLock(key_lock); },
+      [&](const auto &key_lock) { right_lock.AddIntentionsOfKeyLock(key_lock); });
   }
-
-  auto workers_to_wake = owner_.page_lock_->GetWaiters();
-
-  owner_.page_lock_ = std::move(left_lock);
-  right.owner_.page_lock_ = std::move(right_lock);
 
   return workers_to_wake;
 }
@@ -66,8 +66,8 @@ auto PageLockState::Guard::SplitInto(timestamp_t txn_ts, bool holds_shared, Guar
 auto PageLockState::Guard::CanMergeInto(Guard &right, PageLockMergeParams params,
                                         std::span<const u8> left_upper_fence,
                                         bool left_upper_fence_is_existing_key) -> bool {
-  if (owner_.page_lock_) {
-    return owner_.page_lock_->CanMergeInto(*right.owner_.page_lock_, params);
+  if (IsHierarchicalLocking()) {
+    return owner_.page_lock_.CanMergeInto(right.owner_.page_lock_, params);
   }
 
   if (left_upper_fence_is_existing_key) {
@@ -84,7 +84,12 @@ auto PageLockState::Guard::MergeInto(Guard &right) -> std::vector<wid_t> {
     table->MergeInto(right.GetOrCreateLockTable());
   }
   owner_.table_.reset();
-  return owner_.page_lock_ ? owner_.page_lock_->MergeInto(*right.owner_.page_lock_) : std::vector<wid_t>();
+
+  if (!IsHierarchicalLocking()) {
+    return {};
+  }
+
+  return owner_.page_lock_.MergeInto(right.owner_.page_lock_);
 }
 
 }  // namespace leanstore::transaction::svcc::inpage

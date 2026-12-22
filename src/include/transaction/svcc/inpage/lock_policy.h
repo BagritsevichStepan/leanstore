@@ -18,14 +18,16 @@ enum class LockAcquisitionStatus : u8 {
  * @brief Returns true if the lock policy is No-Wait
  */
 inline auto IsNoWait() -> bool {
-  return FLAGS_txn_inpage_lock_policy == "nowait";
+  static const bool is_no_wait = FLAGS_txn_inpage_lock_policy == "nowait";
+  return is_no_wait;
 }
 
 /**
  * @brief Returns true if the lock policy is Wait-Die
  */
 inline auto IsWaitDie() -> bool {
-  return FLAGS_txn_inpage_lock_policy == "waitdie";
+  static const bool is_wait_die = FLAGS_txn_inpage_lock_policy == "waitdie";
+  return is_wait_die;
 }
 
 /**
