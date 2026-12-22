@@ -4,22 +4,9 @@
 
 namespace leanstore::transaction::svcc::inpage {
 
-auto PageLockState::Guard::UnlockPageIntention(LockPolicyParams policy) -> std::vector<wid_t> {
-  if (!policy.exclusive || !IsHierarchicalLocking()) {
-    return {};
-  }
-
-  return UnlockPage({PageLockMode::INTENTION_EXCLUSIVE, policy.worker_id, policy.txn_ts});
-}
-
 auto PageLockState::Guard::TryRelease(std::span<const u8> key,
                                       LockReleaseParams params) -> std::optional<std::vector<wid_t>> {
-  auto *table = GetLockTableIfExists();
-  if (table == nullptr) {
-    return std::nullopt;
-  }
-
-  auto workers_to_wake = table->TryRelease(key, params);
+  auto workers_to_wake = lock_table.TryRelease(key, params);
   if (!workers_to_wake.has_value()) {
     return std::nullopt;
   }
@@ -33,13 +20,9 @@ auto PageLockState::Guard::TryRelease(std::span<const u8> key,
 auto PageLockState::Guard::SplitInto(timestamp_t txn_ts, bool holds_shared, Guard &right,
                                      std::span<const u8> separator,
                                      const ComparisonLambda &cmp) -> std::vector<wid_t> {
-  auto *table = GetLockTableIfExists();
-
   if (!IsHierarchicalLocking()) {
-    if (table != nullptr) {
-      table->MoveLocksAboveInto(
-        separator, cmp, right.GetOrCreateLockTable(), [](const auto &) {}, [](const auto &) {});
-    }
+    lock_table.MoveLocksAboveInto(
+      separator, cmp, right.lock_table, [](const auto &) {}, [](const auto &) {});
     return {};
   }
 
@@ -53,12 +36,10 @@ auto PageLockState::Guard::SplitInto(timestamp_t txn_ts, bool holds_shared, Guar
   left_lock.Reset(txn_ts, holds_shared);
   right_lock.Reset(txn_ts, holds_shared);
 
-  if (table != nullptr) {
-    table->MoveLocksAboveInto(
-      separator, cmp, right.GetOrCreateLockTable(),
-      [&](const auto &key_lock) { left_lock.AddIntentionsOfKeyLock(key_lock); },
-      [&](const auto &key_lock) { right_lock.AddIntentionsOfKeyLock(key_lock); });
-  }
+  lock_table.MoveLocksAboveInto(
+    separator, cmp, right.lock_table,
+    [&](const auto &key_lock) { left_lock.AddIntentionsOfKeyLock(key_lock); },
+    [&](const auto &key_lock) { right_lock.AddIntentionsOfKeyLock(key_lock); });
 
   return workers_to_wake;
 }
@@ -74,16 +55,12 @@ auto PageLockState::Guard::CanMergeInto(Guard &right, PageLockMergeParams params
     return true;
   }
 
-  auto *table = GetLockTableIfExists();
-  return table == nullptr || table->IsRangeLockFree(left_upper_fence);
+  return lock_table.IsRangeLockFree(left_upper_fence);
 }
 
 auto PageLockState::Guard::MergeInto(Guard &right) -> std::vector<wid_t> {
-  auto *table = GetLockTableIfExists();
-  if (table != nullptr && !table->IsEmpty()) {
-    table->MergeInto(right.GetOrCreateLockTable());
-  }
-  owner_.table_.reset();
+  lock_table.MergeInto(right.lock_table);
+  lock_table = PageLockTable();
 
   if (!IsHierarchicalLocking()) {
     return {};

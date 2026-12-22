@@ -126,8 +126,8 @@ auto HierarchicalLockManager::TryLockKey(const LockableTuple *key, pageid_t page
     }
   }
 
-  auto &lock_table = page_guard.GetOrCreateLockTable();
-  const auto result = lock_table.TryAcquire({key->key, key->key_len}, params, LockScope(holds_shared, false));
+  const auto result =
+    page_guard.lock_table.TryAcquire({key->key, key->key_len}, params, LockScope(holds_shared, false));
 
   if (result.status == LockAcquisitionStatus::ABORT && exclusive) {
     WakeWaiters(page_guard.UnlockPage(

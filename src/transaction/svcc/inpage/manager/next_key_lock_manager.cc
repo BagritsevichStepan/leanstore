@@ -14,10 +14,8 @@ auto NextKeyLockManager::TryLock(const LockableTuple *key, pageid_t page_id, con
   const auto [wanted_lock_scope, upgrade_lock_scope] = held_lock.PrepareWantedAndUpgradeScopes(params);
 
   if (!wanted_lock_scope.IsEmpty()) {
-    auto &lock_table = page_guard.GetOrCreateLockTable();
-
-    const auto result =
-      lock_table.TryAcquire({key->key, key->key_len}, {params.policy, wanted_lock_scope}, upgrade_lock_scope);
+    const auto result = page_guard.lock_table.TryAcquire({key->key, key->key_len}, {params.policy, wanted_lock_scope},
+                                                         upgrade_lock_scope);
 
     if (!result.scope.IsEmpty()) {
       if (held_key_it == held_keys.end()) {

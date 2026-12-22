@@ -154,14 +154,13 @@ void BTree::TrySplit(ExclusiveGuard<BTreeNode> &&parent, ExclusiveGuard<BTreeNod
 
   if (!node_is_inner && IsSvccInPageLock() && IsNextKeyLocking() && sep_info.is_truncated) {
     auto node_locks = buffer_->BufferFramePage(node.PageID()).lock_state->Lock();
-    auto *lock_table = node_locks.GetLockTableIfExists();
 
     const leng_t right_pos = sep_info.slot + 1;
     const u32 right_key_len = node->GetFullKeyOrUpperFenceLength(right_pos);
     u8 right_key[right_key_len];
     node->GetFullKeyOrUpperFence(right_pos, right_key_len, right_key);
 
-    if (lock_table != nullptr && !lock_table->IsRangeLockFree({right_key, right_key_len})) {
+    if (!node_locks.lock_table.IsRangeLockFree({right_key, right_key_len})) {
       sep_info = node->GetFullSeparator(sep_info.slot);
     }
   }
