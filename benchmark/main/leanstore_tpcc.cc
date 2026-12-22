@@ -32,8 +32,9 @@ auto main(int argc, char **argv) -> int {
     FLAGS_tpcc_warehouse_count, true, true, true, static_cast<double>(FLAGS_txn_rate) / FLAGS_worker_count, *db);
 
   // TPC-C loader
+  const std::string load_isolation_level = FLAGS_txn_lock_inpage ? "ru" : FLAGS_txn_default_isolation_level;
   db->worker_pool.ScheduleSyncJob(0, [&]() {
-    db->StartTransaction();
+    db->StartTransaction(0, leanstore::Transaction::Mode::OLTP, load_isolation_level);
     tpcc->LoadItem();
     tpcc->LoadWarehouse();
     db->CommitTransaction();
@@ -42,7 +43,7 @@ auto main(int argc, char **argv) -> int {
     spdlog::debug("Prepare warehouse {}", w_id);
     db->worker_pool.ScheduleAsyncJob(w_id % FLAGS_worker_count, [&, w_id]() {
       tpcc->InitializeThread();
-      db->StartTransaction();
+      db->StartTransaction(0, leanstore::Transaction::Mode::OLTP, load_isolation_level);
       tpcc->LoadStock(w_id);
       tpcc->LoadDistrinct(w_id);
       for (Integer d_id = 1; d_id <= tpcc->D_PER_WH; d_id++) {
