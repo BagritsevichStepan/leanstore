@@ -31,11 +31,11 @@ class InPageLockManager {
   InPageLockManager(const InPageLockManager &) = delete;
   auto operator=(const InPageLockManager &) -> InPageLockManager & = delete;
 
-  virtual auto TryLock(const LockableTuple *key, pageid_t page_id, LockAcquisitionParams params,
+  virtual auto TryLock(const LockableTuple *key, pageid_t page_id, const LockAcquisitionParams &params,
                        std::span<const u8> undo_payload,
                        PageLockState::Guard &page_guard) -> LockAcquisitionStatus = 0;
 
-  virtual void AddAwaitedLock(const LockableTuple *key, pageid_t page_id, LockAcquisitionParams params) = 0;
+  virtual void AddAwaitedLock(const LockableTuple *key, pageid_t page_id, const LockAcquisitionParams &params) = 0;
 
   virtual void ReleaseAllLocks(timestamp_t txn_ts, wid_t worker_id, const UndoFn &undo_cb,
                                const ReleaseLockFn &release_lock_cb) = 0;

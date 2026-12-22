@@ -2,7 +2,7 @@
 
 namespace leanstore::transaction::svcc::inpage {
 
-auto NoWaitHierarchicalLock::TryAcquire(PageLockAcquisitionParams params) -> LockAcquisitionStatus {
+auto NoWaitHierarchicalLock::TryAcquire(const PageLockAcquisitionParams &params) -> LockAcquisitionStatus {
   switch (params.wanted_lock_mode) {
     case PageLockMode::INTENTION_EXCLUSIVE:
       if (HasForeignShared(params.own_shared)) {

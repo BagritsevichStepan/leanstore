@@ -44,7 +44,7 @@ class PageLockTable {
   PageLockTable();
 
   /* Acquires the asked components of the lock of key, created if absent */
-  auto TryAcquire(std::span<const u8> key, LockAcquisitionParams params, LockScope upgrade_scope)
+  auto TryAcquire(std::span<const u8> key, const LockAcquisitionParams &params, LockScope upgrade_scope)
     -> LockAcquisitionResult;
 
   /* Releases the components of scope of the lock of key, if it is in the table. Nullopt if key is absent */

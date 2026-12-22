@@ -11,11 +11,11 @@ namespace leanstore::transaction::svcc::inpage {
  */
 class NextKeyLockManager : public InPageLockManager {
  public:
-  auto TryLock(const LockableTuple *key, pageid_t page_id, LockAcquisitionParams params,
+  auto TryLock(const LockableTuple *key, pageid_t page_id, const LockAcquisitionParams &params,
                std::span<const u8> undo_payload,
                PageLockState::Guard &page_guard) -> LockAcquisitionStatus override;
 
-  void AddAwaitedLock(const LockableTuple *key, pageid_t page_id, LockAcquisitionParams params) override;
+  void AddAwaitedLock(const LockableTuple *key, pageid_t page_id, const LockAcquisitionParams &params) override;
 
   void ReleaseAllLocks(timestamp_t txn_ts, wid_t worker_id, const UndoFn &undo_cb,
                        const ReleaseLockFn &release_lock_cb) override;
@@ -30,7 +30,7 @@ class NextKeyLockManager : public InPageLockManager {
     LockScope exclusive;
     bool has_undo;
 
-    auto PrepareWantedAndUpgradeScopes(LockAcquisitionParams params) const -> std::pair<LockScope, LockScope>;
+    auto PrepareWantedAndUpgradeScopes(const LockAcquisitionParams &params) const -> std::pair<LockScope, LockScope>;
   };
 
   using HeldKeys = phmap::flat_hash_map<const LockableTuple *, HeldKeyLock, LockableTuple::HashPtr,

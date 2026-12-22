@@ -61,7 +61,9 @@ class BufferManager {
   void ValidatePID(pageid_t pid);
   auto IsValidPtr(void *page) -> bool;
   auto ToPID(void *page) -> pageid_t;
-  auto ToPtr(pageid_t page_id) -> storage::Page *;
+  
+  inline auto ToPtr(pageid_t page_id) -> storage::Page * { return &mem_[page_id]; }
+
   auto IsExtent(pageid_t page_id) -> bool;
   auto PageIsDirty(pageid_t page_id) -> bool;
   void MarkModified(pageid_t page_id);
@@ -159,7 +161,7 @@ class BufferManager {
 
   /* The system pages, the last pids of the buffer pool */
   std::unique_ptr<SystemPagePool> system_pool_;
-  
+
   /* SVCC in-page locking: the locks of evicted pages */
   std::unique_ptr<transaction::svcc::inpage::EvictedLockStore> evicted_locks_;
 };

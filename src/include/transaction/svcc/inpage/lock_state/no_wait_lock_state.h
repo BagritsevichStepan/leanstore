@@ -17,7 +17,7 @@ namespace leanstore::transaction::svcc::inpage {
 class NoWaitLockState {
  public:
   /* holds_shared: an upgrade of the caller's own shared lock to an exclusive one */
-  auto TryAcquire(LockPolicyParams params, bool holds_shared) -> LockAcquisitionStatus;
+  auto TryAcquire(const LockPolicyParams &params, bool holds_shared) -> LockAcquisitionStatus;
   auto Release(timestamp_t txn_ts, bool exclusive) -> std::vector<wid_t>;
   auto IsFree() const -> bool;
 
@@ -46,7 +46,7 @@ class NoWaitLockState {
 };
 
 // Implementation
-inline auto NoWaitLockState::TryAcquire(LockPolicyParams params, bool holds_shared) -> LockAcquisitionStatus {
+inline auto NoWaitLockState::TryAcquire(const LockPolicyParams &params, bool holds_shared) -> LockAcquisitionStatus {
   const auto owner_id = GetOwnerId(params.worker_id);
   const bool acquired = params.exclusive ? TryAcquireExclusive(owner_id, holds_shared) : TryAcquireShared(owner_id);
   return acquired ? LockAcquisitionStatus::ACQUIRED : LockAcquisitionStatus::ABORT;

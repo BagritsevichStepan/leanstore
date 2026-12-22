@@ -20,7 +20,7 @@ class OptimisticGuard : public PageGuard<PageClass> {
   OptimisticGuard(buffer::BufferManager *buffer, pageid_t pid, OptimisticGuard<PageClass2> &parent);
 
   void Init();
-  void ValidateOrRestart(bool auto_moved = true) override;
+  void ValidateOrRestart(bool auto_moved = true) final;
   
   void WaitForInPageLock(wid_t worker_id) override;
 

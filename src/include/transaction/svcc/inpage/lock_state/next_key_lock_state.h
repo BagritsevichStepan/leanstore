@@ -20,7 +20,7 @@ namespace leanstore::transaction::svcc::inpage {
 template <class LockState>
 class NextKeyLockState {
  public:
-  auto TryAcquire(LockAcquisitionParams params, LockScope upgrade_scope) -> LockAcquisitionResult;
+  auto TryAcquire(const LockAcquisitionParams &params, LockScope upgrade_scope) -> LockAcquisitionResult;
   auto Release(LockScope scope, timestamp_t txn_ts, bool exclusive) -> std::vector<wid_t>;
   auto IsFree() const -> bool;
   auto IsRangeLockFree() const -> bool;
@@ -41,7 +41,7 @@ inline constexpr bool IS_NEXT_KEY_LOCK_STATE<NextKeyLockState<LockState>> = true
 
 // Implementation
 template <class LockState>
-auto NextKeyLockState<LockState>::TryAcquire(LockAcquisitionParams params, LockScope upgrade_scope)
+auto NextKeyLockState<LockState>::TryAcquire(const LockAcquisitionParams &params, LockScope upgrade_scope)
   -> LockAcquisitionResult {
   LockAcquisitionStatus result = LockAcquisitionStatus::ACQUIRED;
   bool exact_key_acquired = false;

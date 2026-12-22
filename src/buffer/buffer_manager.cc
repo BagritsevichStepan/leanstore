@@ -233,11 +233,6 @@ auto BufferManager::IsValidPtr(void *page) -> bool {
 
 auto BufferManager::ToPID(void *page) -> pageid_t { return reinterpret_cast<storage::Page *>(page) - mem_; }
 
-auto BufferManager::ToPtr(pageid_t page_id) -> storage::Page * {
-  if (FLAGS_blob_normal_buffer_pool) { resident_set_.Contain(page_id); }
-  return &mem_[page_id];
-}
-
 auto BufferManager::IsExtent(pageid_t page_id) -> bool { return page_id >= virtual_cnt_ + system_virtual_cnt_ + 1; }
 
 auto BufferManager::PageIsDirty(pageid_t page_id) -> bool {

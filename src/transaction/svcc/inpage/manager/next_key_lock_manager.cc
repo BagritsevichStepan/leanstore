@@ -2,9 +2,11 @@
 
 namespace leanstore::transaction::svcc::inpage {
 
-auto NextKeyLockManager::TryLock(const LockableTuple *key, pageid_t page_id, LockAcquisitionParams params,
+auto NextKeyLockManager::TryLock(const LockableTuple *key, pageid_t page_id, const LockAcquisitionParams &params,
                                  std::span<const u8> undo_payload, PageLockState::Guard &page_guard)
   -> LockAcquisitionStatus {
+  auto &held_keys = NextKeyLockManager::held_keys;
+
   const auto hash = held_keys.hash(key);
   auto held_key_it = held_keys.find(key, hash);
   const auto held_lock = (held_key_it != held_keys.end()) ? held_key_it->second : HeldKeyLock();
@@ -43,7 +45,8 @@ auto NextKeyLockManager::TryLock(const LockableTuple *key, pageid_t page_id, Loc
   return LockAcquisitionStatus::ACQUIRED;
 }
 
-void NextKeyLockManager::AddAwaitedLock(const LockableTuple *key, pageid_t page_id, LockAcquisitionParams params) {
+void NextKeyLockManager::AddAwaitedLock(const LockableTuple *key, pageid_t page_id,
+                                        const LockAcquisitionParams &params) {
   const auto hash = held_keys.hash(key);
   auto held_key_it = held_keys.find(key, hash);
 
@@ -101,7 +104,7 @@ void NextKeyLockManager::AddGrantedLock(HeldKeys::iterator held_key_it, pageid_t
   entry.shared.Remove(granted_lock_scope);
 }
 
-auto NextKeyLockManager::HeldKeyLock::PrepareWantedAndUpgradeScopes(LockAcquisitionParams params) const
+auto NextKeyLockManager::HeldKeyLock::PrepareWantedAndUpgradeScopes(const LockAcquisitionParams &params) const
   -> std::pair<LockScope, LockScope> {
   const bool wants_exclusive = params.policy.exclusive;
 

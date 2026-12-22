@@ -19,7 +19,7 @@ class NoWaitHierarchicalLock : public HierarchicalLock {
   NoWaitHierarchicalLock() = default;
   NoWaitHierarchicalLock(timestamp_t txn_ts, bool holds_shared);
 
-  auto TryAcquire(PageLockAcquisitionParams params) -> LockAcquisitionStatus override;
+  auto TryAcquire(const PageLockAcquisitionParams &params) -> LockAcquisitionStatus override;
   auto Release(PageLockReleaseParams params) -> std::vector<wid_t> override;
 
   auto HasForeignCoarseLock(timestamp_t txn_ts, bool own_shared) const -> bool override;

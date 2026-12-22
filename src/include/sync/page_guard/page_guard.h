@@ -9,9 +9,9 @@
 #include "transaction/transaction_manager.h"
 
 #include <functional>
+#include <span>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 using TM = leanstore::transaction::Transaction;
 
@@ -114,7 +114,7 @@ class PageGuard {
   /* SVCC in-page locking */
   using InPageLockRequest = std::pair<const transaction::LockableTuple *, transaction::svcc::inpage::LockScope>;
   /* Acquires the asked components of every request under one latch, undo_payload belongs to the first one */
-  auto LockInPage(const std::vector<InPageLockRequest> &requests, std::span<u8> undo_payload, bool exclusive) -> bool;
+  auto LockInPage(std::span<const InPageLockRequest> requests, std::span<u8> undo_payload, bool exclusive) -> bool;
   /* Acquires the range component of the lock of the key that owns the gap at pos */
   auto LockGapOwnerInPage(leng_t tree_id, leng_t pos, const transaction::LockableTuple *exact_key,
                           std::span<u8> undo_payload, bool exclusive) -> bool;

@@ -6,7 +6,7 @@
 
 namespace leanstore::transaction::svcc::inpage {
 
-auto HierarchicalLockManager::TryLock(const LockableTuple *key, pageid_t page_id, LockAcquisitionParams params,
+auto HierarchicalLockManager::TryLock(const LockableTuple *key, pageid_t page_id, const LockAcquisitionParams &params,
                                       std::span<const u8> undo_payload, PageLockState::Guard &page_guard)
   -> LockAcquisitionStatus {
   Ensure(params.scope.Count() == 1);
@@ -18,7 +18,7 @@ auto HierarchicalLockManager::TryLock(const LockableTuple *key, pageid_t page_id
 }
 
 void HierarchicalLockManager::AddAwaitedLock(const LockableTuple *key, pageid_t page_id,
-                                             LockAcquisitionParams params) {
+                                             const LockAcquisitionParams &params) {
   if (awaits_page_lock) {
     awaits_page_lock = false;
     return;
@@ -62,9 +62,11 @@ void HierarchicalLockManager::ReleaseAllLocks(timestamp_t txn_ts, wid_t worker_i
   arena.Reset();
 }
 
-auto HierarchicalLockManager::TryLockPage(pageid_t page_id, LockPolicyParams params,
+auto HierarchicalLockManager::TryLockPage(pageid_t page_id, const LockPolicyParams &params,
                                           PageLockState::Guard &page_guard) -> LockAcquisitionStatus {
   Ensure(!params.exclusive);
+
+  auto &held_page_locks = HierarchicalLockManager::held_page_locks;
   if (held_page_locks.contains(page_id)) {
     return LockAcquisitionStatus::ACQUIRED;
   }
@@ -79,9 +81,12 @@ auto HierarchicalLockManager::TryLockPage(pageid_t page_id, LockPolicyParams par
   return status;
 }
 
-auto HierarchicalLockManager::TryLockKey(const LockableTuple *key, pageid_t page_id, LockAcquisitionParams params,
-                                         std::span<const u8> undo_payload,
+auto HierarchicalLockManager::TryLockKey(const LockableTuple *key, pageid_t page_id,
+                                         const LockAcquisitionParams &params, std::span<const u8> undo_payload,
                                          PageLockState::Guard &page_guard) -> LockAcquisitionStatus {
+  auto &read_locks = HierarchicalLockManager::read_locks;
+  auto &write_locks = HierarchicalLockManager::write_locks;
+
   const auto hash = read_locks.hash(key);
   auto write_lock_it = write_locks.find(key, hash);
 
@@ -139,7 +144,7 @@ auto HierarchicalLockManager::TryLockKey(const LockableTuple *key, pageid_t page
 
 void HierarchicalLockManager::AddGrantedLock(const LockableTuple *key, size_t hash,
                                              ReadLocks::iterator read_lock_it, pageid_t page_id, bool exclusive,
-                                             std::optional<std::span<const u8>> undo_payload) {
+                                             const std::optional<std::span<const u8>> &undo_payload) {
   if (!exclusive) {
     Ensure(read_lock_it == read_locks.end());
     read_locks.emplace_with_hash(hash, CopyTuple(*key), page_id);

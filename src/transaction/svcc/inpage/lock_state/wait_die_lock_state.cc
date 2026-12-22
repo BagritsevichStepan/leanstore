@@ -96,7 +96,7 @@ class ByteReader {
 
 } // namespace
 
-auto WaitDieLockState::TryAcquire(LockPolicyParams params, bool holds_shared) -> LockAcquisitionStatus {
+auto WaitDieLockState::TryAcquire(const LockPolicyParams &params, bool holds_shared) -> LockAcquisitionStatus {
   const auto txn_ts = params.txn_ts;
   const auto lock_mode =
     params.exclusive ? (holds_shared ? LockMode::UPGRADE : LockMode::EXCLUSIVE) : LockMode::SHARED;
@@ -139,7 +139,7 @@ auto WaitDieLockState::GetOldestOwnerTimestamp() const -> timestamp_t {
   return owners_.Front().ts;
 }
 
-auto WaitDieLockState::UpgradeToExclusive(LockPolicyParams params) -> LockAcquisitionStatus {
+auto WaitDieLockState::UpgradeToExclusive(const LockPolicyParams &params) -> LockAcquisitionStatus {
   const auto txn_ts = params.txn_ts;
 
   if (txn_ts != owners_.Front().ts) {

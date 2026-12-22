@@ -11,6 +11,7 @@
 #include "transaction/svcc/inpage/page_lock_state.h"
 #include "transaction/svcc/inpage/page_lock_table.h"
 
+#include <array>
 #include <optional>
 #include <stdexcept>
 #include <type_traits>
@@ -83,7 +84,7 @@ void PageGuard<PageClass>::WaitForInPageLock([[maybe_unused]] wid_t worker_id) {
 }
 
 template <class PageClass>
-auto PageGuard<PageClass>::LockInPage(const std::vector<InPageLockRequest> &requests, std::span<u8> undo_payload,
+auto PageGuard<PageClass>::LockInPage(std::span<const InPageLockRequest> requests, std::span<u8> undo_payload,
                                       bool exclusive) -> bool {
   auto lock_state = buffer_->BufferFramePage(page_id_).lock_state.get();
 
@@ -183,13 +184,11 @@ auto PageGuard<storage::BTreeNode>::LockGapOwnerInPage(leng_t tree_id, leng_t po
   LOCKABLE_TUPLE_STACK_RESERVE(gap_owner, gap_owner_key_len, tree_id);
   node->GetFullKeyOrUpperFence(pos, gap_owner_key_len, gap_owner->key);
 
-  std::vector<InPageLockRequest> requests;
-  requests.emplace_back(gap_owner, LockScope(false, true));
-  if (exact_key != nullptr) {
-    requests.emplace_back(exact_key, LockScope(true, true));
-  }
+  const std::array<InPageLockRequest, 2> requests{
+    {{gap_owner, LockScope(false, true)}, {exact_key, LockScope(true, true)}}};
+  const size_t request_count = (exact_key != nullptr) ? 2 : 1;
 
-  return LockInPage(requests, undo_payload, exclusive);
+  return LockInPage(std::span(requests).first(request_count), undo_payload, exclusive);
 }
 
 template <class PageClass>
@@ -203,7 +202,8 @@ auto PageGuard<PageClass>::TryLockRead(leng_t tree_id, std::span<u8> key, leng_t
 
   if (IsHierarchicalLocking() || found) {
     LOCKABLE_TUPLE_STACK(lockable, key, tree_id);
-    return LockInPage({{lockable, LockScope(true, false)}}, {}, false);
+    const InPageLockRequest request{lockable, LockScope(true, false)};
+    return LockInPage({&request, 1}, {}, false);
   }
 
   return LockGapOwnerInPage(tree_id, pos, nullptr, {}, false);
@@ -221,7 +221,8 @@ auto PageGuard<PageClass>::TryLockInsert(leng_t tree_id, std::span<u8> key, leng
   LOCKABLE_TUPLE_STACK(lockable, key, tree_id);
 
   if (IsHierarchicalLocking()) {
-    return LockInPage({{lockable, LockScope(true, false)}}, {}, true);
+    const InPageLockRequest request{lockable, LockScope(true, false)};
+    return LockInPage({&request, 1}, {}, true);
   }
 
   return LockGapOwnerInPage(tree_id, pos, lockable, {}, true);
@@ -237,7 +238,8 @@ auto PageGuard<PageClass>::TryLockUpdate(leng_t tree_id, std::span<u8> undo_payl
   }
 
   LOCKABLE_TUPLE_STACK(lockable, key, tree_id);
-  return LockInPage({{lockable, LockScope(true, false)}}, undo_payload, true);
+  const InPageLockRequest request{lockable, LockScope(true, false)};
+  return LockInPage({&request, 1}, undo_payload, true);
 }
 
 template <class PageClass>
@@ -253,7 +255,8 @@ auto PageGuard<PageClass>::TryLockDelete(leng_t tree_id, std::span<u8> undo_payl
   LOCKABLE_TUPLE_STACK(lockable, key, tree_id);
 
   if (IsHierarchicalLocking()) {
-    return LockInPage({{lockable, LockScope(true, false)}}, undo_payload, true);
+    const InPageLockRequest request{lockable, LockScope(true, false)};
+    return LockInPage({&request, 1}, undo_payload, true);
   }
 
   return LockGapOwnerInPage(tree_id, pos + 1, lockable, undo_payload, true);
@@ -269,7 +272,8 @@ auto PageGuard<PageClass>::TryLockScanLeaf(leng_t tree_id) -> bool {
   }
 
   LOCKABLE_TUPLE_STACK_RESERVE(lockable, 0, tree_id);
-  return LockInPage({{lockable, LockScope(false, true)}}, {}, false);
+  const InPageLockRequest request{lockable, LockScope(false, true)};
+  return LockInPage({&request, 1}, {}, false);
 }
 
 template <class PageClass>
@@ -282,7 +286,8 @@ auto PageGuard<PageClass>::TryLockScanRecord(leng_t tree_id, std::span<u8> key) 
   }
 
   LOCKABLE_TUPLE_STACK(lockable, key, tree_id);
-  return LockInPage({{lockable, LockScope(true, true)}}, {}, false);
+  const InPageLockRequest request{lockable, LockScope(true, true)};
+  return LockInPage({&request, 1}, {}, false);
 }
 
 template <class PageClass>

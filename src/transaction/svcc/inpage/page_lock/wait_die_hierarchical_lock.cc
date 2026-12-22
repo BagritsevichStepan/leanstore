@@ -15,7 +15,7 @@ auto PageOwnerNode::ConflictsWith(PageLockMode wanted_lock_mode) const -> bool {
   }
 }
 
-auto WaitDieHierarchicalLock::TryAcquire(PageLockAcquisitionParams params) -> LockAcquisitionStatus {
+auto WaitDieHierarchicalLock::TryAcquire(const PageLockAcquisitionParams &params) -> LockAcquisitionStatus {
   auto *own_owner = owners_.Find(params.txn_ts);
 
   if (own_owner != nullptr && params.wanted_lock_mode == PageLockMode::SHARED && own_owner->holds_shared) {

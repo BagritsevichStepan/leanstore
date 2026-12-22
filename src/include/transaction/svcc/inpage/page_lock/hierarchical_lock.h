@@ -23,7 +23,7 @@ class HierarchicalLock {
   HierarchicalLock(const HierarchicalLock &) = delete;
   auto operator=(const HierarchicalLock &) -> HierarchicalLock & = delete;
 
-  virtual auto TryAcquire(PageLockAcquisitionParams params) -> LockAcquisitionStatus = 0;
+  virtual auto TryAcquire(const PageLockAcquisitionParams &params) -> LockAcquisitionStatus = 0;
   virtual auto Release(PageLockReleaseParams params) -> std::vector<wid_t> = 0;
 
   virtual auto HasForeignCoarseLock(timestamp_t txn_ts, bool own_shared) const -> bool = 0;

@@ -11,11 +11,11 @@ namespace leanstore::transaction::svcc::inpage {
  */
 class HierarchicalLockManager : public InPageLockManager {
  public:
-  auto TryLock(const LockableTuple *key, pageid_t page_id, LockAcquisitionParams params,
+  auto TryLock(const LockableTuple *key, pageid_t page_id, const LockAcquisitionParams &params,
                std::span<const u8> undo_payload,
                PageLockState::Guard &page_guard) -> LockAcquisitionStatus override;
 
-  void AddAwaitedLock(const LockableTuple *key, pageid_t page_id, LockAcquisitionParams params) override;
+  void AddAwaitedLock(const LockableTuple *key, pageid_t page_id, const LockAcquisitionParams &params) override;
 
   void ReleaseAllLocks(timestamp_t txn_ts, wid_t worker_id, const UndoFn &undo_cb,
                        const ReleaseLockFn &release_lock_cb) override;
@@ -37,14 +37,14 @@ class HierarchicalLockManager : public InPageLockManager {
   using WriteLocks = phmap::flat_hash_map<const LockableTuple *, HeldWriteLock, LockableTuple::HashPtr,
                                           LockableTuple::EqualPtr>;
 
-  auto TryLockPage(pageid_t page_id, LockPolicyParams params,
+  auto TryLockPage(pageid_t page_id, const LockPolicyParams &params,
                    PageLockState::Guard &page_guard) -> LockAcquisitionStatus;
 
-  auto TryLockKey(const LockableTuple *key, pageid_t page_id, LockAcquisitionParams params,
+  auto TryLockKey(const LockableTuple *key, pageid_t page_id, const LockAcquisitionParams &params,
                   std::span<const u8> undo_payload, PageLockState::Guard &page_guard) -> LockAcquisitionStatus;
 
   void AddGrantedLock(const LockableTuple *key, size_t hash, ReadLocks::iterator read_lock_it, pageid_t page_id,
-                      bool exclusive, std::optional<std::span<const u8>> undo_payload);
+                      bool exclusive, const std::optional<std::span<const u8>> &undo_payload);
 
   void ReleaseAllPageLocks(timestamp_t txn_ts, wid_t worker_id);
 

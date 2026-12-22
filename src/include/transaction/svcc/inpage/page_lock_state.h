@@ -30,7 +30,7 @@ class PageLockState {
    public:
     explicit Guard(PageLockState &owner);
 
-    auto TryLockPage(PageLockAcquisitionParams params) -> LockAcquisitionStatus;
+    auto TryLockPage(const PageLockAcquisitionParams &params) -> LockAcquisitionStatus;
     auto UnlockPage(PageLockReleaseParams params) -> std::vector<wid_t>;
     auto UnlockPageIntention(LockPolicyParams policy) -> std::vector<wid_t>;
 
@@ -88,7 +88,7 @@ inline auto PageLockState::Guard::IsEvictedWithLocks() const -> bool {
   return owner_.state_ == State::EVICTED_WITH_LOCKS;
 }
 
-inline auto PageLockState::Guard::TryLockPage(PageLockAcquisitionParams params) -> LockAcquisitionStatus {
+inline auto PageLockState::Guard::TryLockPage(const PageLockAcquisitionParams &params) -> LockAcquisitionStatus {
   Ensure(owner_.page_lock_ != nullptr);
   return owner_.page_lock_->TryAcquire(params);
 }

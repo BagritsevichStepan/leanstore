@@ -7,7 +7,7 @@
 
 namespace leanstore::transaction::svcc::inpage {
 
-auto PageLockTable::TryAcquire(std::span<const u8> key, LockAcquisitionParams params, LockScope upgrade_scope)
+auto PageLockTable::TryAcquire(std::span<const u8> key, const LockAcquisitionParams &params, LockScope upgrade_scope)
   -> LockAcquisitionResult {
   auto key_view = AsKey(key);
 
