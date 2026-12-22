@@ -1,27 +1,8 @@
 #include "transaction/svcc/inpage/page_lock_state.h"
 
 #include "common/exceptions.h"
-#include "transaction/svcc/inpage/page_lock/no_wait_hierarchical_lock.h"
-#include "transaction/svcc/inpage/page_lock/wait_die_hierarchical_lock.h"
-
-#include <type_traits>
 
 namespace leanstore::transaction::svcc::inpage {
-
-namespace {
-
-template <class LockState>
-void AddIntentionsOfKeyLock(HierarchicalLock &page_lock, const LockState &key_lock) {
-  if constexpr (std::is_same_v<LockState, NoWaitLockState>) {
-    static_cast<NoWaitHierarchicalLock &>(page_lock).AddIntentionsOfKeyLock(key_lock);
-  } else if constexpr (std::is_same_v<LockState, WaitDieLockState>) {
-    static_cast<WaitDieHierarchicalLock &>(page_lock).AddIntentionsOfKeyLock(key_lock);
-  } else {
-    UnreachableCode();
-  }
-}
-
-}  // namespace
 
 auto PageLockState::Guard::UnlockPageIntention(LockPolicyParams policy) -> std::vector<wid_t> {
   if (!policy.exclusive || owner_.page_lock_ == nullptr) {
@@ -70,8 +51,8 @@ auto PageLockState::Guard::SplitInto(timestamp_t txn_ts, bool holds_shared, Guar
   if (table != nullptr) {
     table->MoveLocksAboveInto(
       separator, cmp, right.GetOrCreateLockTable(),
-      [&](const auto &key_lock) { AddIntentionsOfKeyLock(*left_lock, key_lock); },
-      [&](const auto &key_lock) { AddIntentionsOfKeyLock(*right_lock, key_lock); });
+      [&](const auto &key_lock) { left_lock->AddIntentionsOfKeyLock(key_lock); },
+      [&](const auto &key_lock) { right_lock->AddIntentionsOfKeyLock(key_lock); });
   }
 
   auto workers_to_wake = owner_.page_lock_->GetWaiters();
@@ -80,6 +61,30 @@ auto PageLockState::Guard::SplitInto(timestamp_t txn_ts, bool holds_shared, Guar
   right.owner_.page_lock_ = std::move(right_lock);
 
   return workers_to_wake;
+}
+
+auto PageLockState::Guard::CanMergeInto(Guard &right, PageLockMergeParams params,
+                                        std::span<const u8> left_upper_fence,
+                                        bool left_upper_fence_is_existing_key) -> bool {
+  if (owner_.page_lock_) {
+    return owner_.page_lock_->CanMergeInto(*right.owner_.page_lock_, params);
+  }
+
+  if (left_upper_fence_is_existing_key) {
+    return true;
+  }
+
+  auto *table = GetLockTableIfExists();
+  return table == nullptr || table->IsRangeLockFree(left_upper_fence);
+}
+
+auto PageLockState::Guard::MergeInto(Guard &right) -> std::vector<wid_t> {
+  auto *table = GetLockTableIfExists();
+  if (table != nullptr && !table->IsEmpty()) {
+    table->MergeInto(right.GetOrCreateLockTable());
+  }
+  owner_.table_.reset();
+  return owner_.page_lock_ ? owner_.page_lock_->MergeInto(*right.owner_.page_lock_) : std::vector<wid_t>();
 }
 
 }  // namespace leanstore::transaction::svcc::inpage

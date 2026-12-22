@@ -40,7 +40,9 @@ class InPageLockManager {
   virtual void ReleaseAllLocks(timestamp_t txn_ts, wid_t worker_id, const UndoFn &undo_cb,
                                const ReleaseLockFn &release_lock_cb) = 0;
 
-  virtual auto SplitPageLock(pageid_t split_page_id, pageid_t new_right_page_id) -> bool = 0;
+  virtual auto HoldsPageLock(pageid_t page_id) -> bool;
+  virtual auto SplitPageLock(pageid_t split_page_id, pageid_t new_right_page_id) -> bool;
+  virtual void MergePageLock(pageid_t retired_left_page_id, pageid_t merged_right_page_id);
 
   void WakeWaiters(std::span<const wid_t> workers);
   void WaitUntilGranted(wid_t worker_id);
@@ -85,6 +87,19 @@ inline void InPageLockManager::WakeWaiters(std::span<const wid_t> workers) {
 
 inline auto InPageLockManager::CopyUndoPayload(std::span<const u8> undo_payload) -> std::span<const u8> {
   return arena.Copy(undo_payload);
+}
+
+inline auto InPageLockManager::HoldsPageLock([[maybe_unused]] pageid_t page_id) -> bool {
+  return false;
+}
+
+inline auto InPageLockManager::SplitPageLock([[maybe_unused]] pageid_t split_page_id,
+                                      [[maybe_unused]] pageid_t new_right_page_id) -> bool {
+  return false;
+}
+
+inline void InPageLockManager::MergePageLock([[maybe_unused]] pageid_t retired_left_page_id,
+                                             [[maybe_unused]] pageid_t merged_right_page_id) {
 }
 
 }  // namespace leanstore::transaction::svcc::inpage

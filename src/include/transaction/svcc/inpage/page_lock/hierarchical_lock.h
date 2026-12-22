@@ -28,6 +28,15 @@ class HierarchicalLock {
 
   virtual auto HasForeignCoarseLock(timestamp_t txn_ts, bool own_shared) const -> bool = 0;
   virtual auto GetWaiters() const -> std::vector<wid_t> = 0;
+
+  auto CanMergeInto(const HierarchicalLock &right, PageLockMergeParams params) const -> bool;
+  virtual auto MergeInto(HierarchicalLock &right) -> std::vector<wid_t> = 0;
+
+  template <class LockState>
+  void AddIntentionsOfKeyLock(const LockState &key_lock);
+
+ protected:
+  virtual auto HasForeignIntentionExclusiveLock(timestamp_t txn_ts, wid_t worker_id) const -> bool = 0;
 };
 
 }  // namespace leanstore::transaction::svcc::inpage

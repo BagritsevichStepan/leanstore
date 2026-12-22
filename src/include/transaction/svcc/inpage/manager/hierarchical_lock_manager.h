@@ -20,7 +20,9 @@ class HierarchicalLockManager : public InPageLockManager {
   void ReleaseAllLocks(timestamp_t txn_ts, wid_t worker_id, const UndoFn &undo_cb,
                        const ReleaseLockFn &release_lock_cb) override;
 
+  auto HoldsPageLock(pageid_t page_id) -> bool override;
   auto SplitPageLock(pageid_t split_page_id, pageid_t new_right_page_id) -> bool override;
+  void MergePageLock(pageid_t retired_left_page_id, pageid_t merged_right_page_id) override;
 
   auto EmptyLocalSet() -> bool override;
 
@@ -55,6 +57,10 @@ class HierarchicalLockManager : public InPageLockManager {
 };
 
 // Implementation
+inline auto HierarchicalLockManager::HoldsPageLock(pageid_t page_id) -> bool {
+  return held_page_locks.contains(page_id);
+}
+
 inline auto HierarchicalLockManager::SplitPageLock(pageid_t split_page_id, pageid_t new_right_page_id) -> bool {
   if (!held_page_locks.contains(split_page_id)) {
     return false;
@@ -64,12 +70,14 @@ inline auto HierarchicalLockManager::SplitPageLock(pageid_t split_page_id, pagei
   return true;
 }
 
-inline auto HierarchicalLockManager::EmptyLocalSet() -> bool {
-  return read_locks.empty() && write_locks.empty() && held_page_locks.empty();
+inline void HierarchicalLockManager::MergePageLock(pageid_t retired_left_page_id, pageid_t merged_right_page_id) {
+  if (held_page_locks.erase(retired_left_page_id) > 0) {
+    held_page_locks.insert(merged_right_page_id);
+  }
 }
 
-inline void HierarchicalLockManager::UpdateAwaitsPageLock(LockAcquisitionStatus page_lock_status) {
-  awaits_page_lock = (page_lock_status == LockAcquisitionStatus::MUST_WAIT);
+inline auto HierarchicalLockManager::EmptyLocalSet() -> bool {
+  return read_locks.empty() && write_locks.empty() && held_page_locks.empty();
 }
 
 }  // namespace leanstore::transaction::svcc::inpage

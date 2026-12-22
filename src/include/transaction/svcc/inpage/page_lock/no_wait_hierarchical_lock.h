@@ -23,11 +23,16 @@ class NoWaitHierarchicalLock : public HierarchicalLock {
   auto Release(PageLockReleaseParams params) -> std::vector<wid_t> override;
 
   auto HasForeignCoarseLock(timestamp_t txn_ts, bool own_shared) const -> bool override;
+  
   auto GetWaiters() const -> std::vector<wid_t> override;
+  
+  auto MergeInto(HierarchicalLock &right) -> std::vector<wid_t> override;
 
   void AddIntentionsOfKeyLock(const NoWaitLockState &key_lock);
 
  private:
+  auto HasForeignIntentionExclusiveLock(timestamp_t txn_ts, wid_t worker_id) const -> bool override;
+
   void AddIntentionExclusive(wid_t worker_id);
 
   auto HasForeignShared(bool own_shared) const -> bool;
@@ -47,7 +52,29 @@ inline auto NoWaitHierarchicalLock::HasForeignCoarseLock([[maybe_unused]] timest
   return HasForeignShared(own_shared);
 }
 
+inline auto NoWaitHierarchicalLock::HasForeignIntentionExclusiveLock([[maybe_unused]] timestamp_t txn_ts,
+                                                                     wid_t worker_id) const -> bool {
+  return HasForeignIntentionExclusive(worker_id);
+}
+
 inline auto NoWaitHierarchicalLock::GetWaiters() const -> std::vector<wid_t> {
+  return {};
+}
+
+inline auto NoWaitHierarchicalLock::MergeInto(HierarchicalLock &right) -> std::vector<wid_t> {
+  auto &right_lock = static_cast<NoWaitHierarchicalLock &>(right);
+
+  intention_exclusive_owners_.ForEach([&](wid_t worker_id, u16 count) {
+    right_lock.intention_exclusive_owners_.GetOrInsert(worker_id) += count;
+  });
+
+  if (shared_count_ > 0) {
+    right_lock.shared_count_ = 1;
+  }
+
+  intention_exclusive_owners_ = {};
+  shared_count_ = 0;
+
   return {};
 }
 
@@ -69,7 +96,8 @@ inline auto NoWaitHierarchicalLock::HasForeignShared(bool own_shared) const -> b
 }
 
 inline auto NoWaitHierarchicalLock::HasForeignIntentionExclusive(wid_t asking_worker_id) const -> bool {
-  return intention_exclusive_owners_.Size() > (intention_exclusive_owners_.Contains(asking_worker_id) ? 1U : 0U);
+  const auto owners_count = intention_exclusive_owners_.Size();
+  return owners_count >= 2 || (owners_count == 1 && !intention_exclusive_owners_.Contains(asking_worker_id));
 }
 
 }  // namespace leanstore::transaction::svcc::inpage

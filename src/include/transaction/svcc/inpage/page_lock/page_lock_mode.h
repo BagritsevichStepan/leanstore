@@ -26,4 +26,11 @@ struct PageLockReleaseParams {
   timestamp_t txn_ts;
 };
 
+struct PageLockMergeParams {
+  wid_t worker_id;
+  timestamp_t txn_ts;
+  bool own_left_shared;
+  bool own_right_shared;
+};
+
 }  // namespace leanstore::transaction::svcc::inpage

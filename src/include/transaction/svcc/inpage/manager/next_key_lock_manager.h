@@ -20,8 +20,6 @@ class NextKeyLockManager : public InPageLockManager {
   void ReleaseAllLocks(timestamp_t txn_ts, wid_t worker_id, const UndoFn &undo_cb,
                        const ReleaseLockFn &release_lock_cb) override;
 
-  auto SplitPageLock(pageid_t split_page_id, pageid_t new_right_page_id) -> bool override;
-
   auto EmptyLocalSet() -> bool override;
 
  private:
@@ -47,11 +45,6 @@ class NextKeyLockManager : public InPageLockManager {
 };
 
 // Implementation
-inline auto NextKeyLockManager::SplitPageLock([[maybe_unused]] pageid_t split_page_id,
-                                              [[maybe_unused]] pageid_t new_right_page_id) -> bool {
-  return false;
-}
-
 inline auto NextKeyLockManager::EmptyLocalSet() -> bool {
   return held_keys.empty();
 }

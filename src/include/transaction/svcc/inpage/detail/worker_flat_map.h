@@ -23,6 +23,9 @@ class WorkerFlatMap {
   auto Contains(wid_t worker_id) const -> bool;
   auto Size() const -> size_t;
 
+  template <class Fn>
+  void ForEach(Fn &&fn) const;
+
  private:
   static auto IsBefore(const std::pair<wid_t, Value> &entry, wid_t worker_id) -> bool;
 
@@ -72,6 +75,14 @@ auto WorkerFlatMap<Value>::Contains(wid_t worker_id) const -> bool {
 template <class Value>
 auto WorkerFlatMap<Value>::Size() const -> size_t {
   return entries_.size();
+}
+
+template <class Value>
+template <class Fn>
+void WorkerFlatMap<Value>::ForEach(Fn &&fn) const {
+  for (const auto &[worker_id, value] : entries_) {
+    fn(worker_id, value);
+  }
 }
 
 template <class Value>

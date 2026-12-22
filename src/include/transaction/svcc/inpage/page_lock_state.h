@@ -40,6 +40,10 @@ class PageLockState {
     auto SplitInto(timestamp_t txn_ts, bool holds_shared, Guard &right, std::span<const u8> separator,
                    const ComparisonLambda &cmp) -> std::vector<wid_t>;
 
+    auto CanMergeInto(Guard &right, PageLockMergeParams params, std::span<const u8> left_upper_fence,
+                      bool left_upper_fence_is_existing_key) -> bool;
+    auto MergeInto(Guard &right) -> std::vector<wid_t>;
+
     auto GetLockTableIfExists() -> PageLockTable *;
     auto GetOrCreateLockTable() -> PageLockTable &;
 

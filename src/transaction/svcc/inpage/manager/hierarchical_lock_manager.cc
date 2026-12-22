@@ -173,4 +173,8 @@ void HierarchicalLockManager::ReleaseAllPageLocks(timestamp_t txn_ts, wid_t work
   }
 }
 
+void HierarchicalLockManager::UpdateAwaitsPageLock(LockAcquisitionStatus page_lock_status) {
+  awaits_page_lock = (page_lock_status == LockAcquisitionStatus::MUST_WAIT);
+}
+
 }  // namespace leanstore::transaction::svcc::inpage

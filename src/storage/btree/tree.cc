@@ -262,16 +262,43 @@ void BTree::EnsureSpaceForSplit(BTreeNode *to_split, std::span<u8> key) {
 /** Try merging `left` into `right` node */
 void BTree::TryMerge(ExclusiveGuard<BTreeNode> &&parent, ExclusiveGuard<BTreeNode> &&left,
                      ExclusiveGuard<BTreeNode> &&right, leng_t left_pos) {
+  // SVCC in-page: the locks of the two leaves must be able to live in one page
+  if (IsSvccInPageLock() && !right->IsInner()) {
+    auto &txn = transaction::Transaction::active_txn;
+    auto *lock_manager = txn.InPageLockManager();
+
+    const bool left_holds_page_lock = lock_manager->HoldsPageLock(left.PageID());
+    const bool right_holds_page_lock = lock_manager->HoldsPageLock(right.PageID());
+    const transaction::svcc::inpage::PageLockMergeParams params{
+      txn.worker_id, txn.start_ts, left_holds_page_lock, right_holds_page_lock};
+
+    const auto upper_fence = left->GetUpperFence();
+    const bool upper_fence_is_existing_key =
+      left->header.count > 0 && left->IsKeyEqualToUpperFence(left->header.count - 1);
+
+    auto left_locks = buffer_->BufferFramePage(left.PageID()).lock_state->Lock();
+    auto right_locks = buffer_->BufferFramePage(right.PageID()).lock_state->Lock();
+
+    if (!left_locks.CanMergeInto(right_locks, params, upper_fence, upper_fence_is_existing_key)) {
+      return;
+    }
+  }
+
   if (left->MergeNodes(left_pos, parent.Ptr(), right.Ptr(), cmp_lambda_)) {
     // SVCC in-page: the locks of the left leaf move to the right one. MergeNodes() leaves the left page as is
     if (IsSvccInPageLock() && !right->IsInner()) {
-      auto left_locks = buffer_->BufferFramePage(left.PageID()).lock_state->Lock();
-      auto right_locks = buffer_->BufferFramePage(right.PageID()).lock_state->Lock();
-      auto left_table = left_locks.GetLockTableIfExists();
-      if (left_table != nullptr && !left_table->IsEmpty()) {
-        left_table->MergeInto(right_locks.GetOrCreateLockTable());
+      auto *lock_manager = transaction::Transaction::active_txn.InPageLockManager();
+
+      lock_manager->MergePageLock(left.PageID(), right.PageID());
+
+      std::vector<wid_t> workers_to_wake;
+      {
+        auto left_locks = buffer_->BufferFramePage(left.PageID()).lock_state->Lock();
+        auto right_locks = buffer_->BufferFramePage(right.PageID()).lock_state->Lock();
+        workers_to_wake = left_locks.MergeInto(right_locks);
       }
-      left_locks.Retire();
+
+      lock_manager->WakeWaiters(workers_to_wake);
     }
     // TODO(XXX): Free page left.PageID()
     if (IsWalEnabled()) {
