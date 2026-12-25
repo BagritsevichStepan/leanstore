@@ -153,14 +153,15 @@ void BTree::TrySplit(ExclusiveGuard<BTreeNode> &&parent, ExclusiveGuard<BTreeNod
   auto sep_info = node->FindSeparator(cmp_lambda_);
 
   if (!node_is_inner && IsSvccInPageLock() && IsNextKeyLocking() && sep_info.is_truncated) {
-    auto node_locks = buffer_->BufferFramePage(node.PageID()).lock_state->Lock();
-
     const leng_t right_pos = sep_info.slot + 1;
     const u32 right_key_len = node->GetFullKeyOrUpperFenceLength(right_pos);
     u8 right_key[right_key_len];
     node->GetFullKeyOrUpperFence(right_pos, right_key_len, right_key);
 
-    if (!node_locks.lock_table.IsRangeLockFree({right_key, right_key_len})) {
+    const std::span<const u8> right_key_span{right_key, right_key_len};
+    auto right_key_guard = buffer_->BufferFramePage(node.PageID()).lock_state->LockTable(right_key_span);
+
+    if (!right_key_guard.lock_table.IsRangeLockFree(right_key_span)) {
       sep_info = node->GetFullSeparator(sep_info.slot);
     }
   }
@@ -190,8 +191,8 @@ void BTree::TrySplit(ExclusiveGuard<BTreeNode> &&parent, ExclusiveGuard<BTreeNod
 
       std::vector<wid_t> workers_to_wake;
       {
-        auto left_locks = buffer_->BufferFramePage(node.PageID()).lock_state->Lock();
-        auto right_locks = buffer_->BufferFramePage(new_child.PageID()).lock_state->Lock();
+        auto left_locks = buffer_->BufferFramePage(node.PageID()).lock_state->LockAll();
+        auto right_locks = buffer_->BufferFramePage(new_child.PageID()).lock_state->LockAll();
         workers_to_wake = left_locks.SplitInto(txn.start_ts, holds_page_lock, right_locks,
                                                {sep_key, sep_info.len}, cmp_lambda_);
       }
@@ -275,8 +276,8 @@ void BTree::TryMerge(ExclusiveGuard<BTreeNode> &&parent, ExclusiveGuard<BTreeNod
     const bool upper_fence_is_existing_key =
       left->header.count > 0 && left->IsKeyEqualToUpperFence(left->header.count - 1);
 
-    auto left_locks = buffer_->BufferFramePage(left.PageID()).lock_state->Lock();
-    auto right_locks = buffer_->BufferFramePage(right.PageID()).lock_state->Lock();
+    auto left_locks = buffer_->BufferFramePage(left.PageID()).lock_state->LockAll();
+    auto right_locks = buffer_->BufferFramePage(right.PageID()).lock_state->LockAll();
 
     if (!left_locks.CanMergeInto(right_locks, params, upper_fence, upper_fence_is_existing_key)) {
       return;
@@ -292,8 +293,8 @@ void BTree::TryMerge(ExclusiveGuard<BTreeNode> &&parent, ExclusiveGuard<BTreeNod
 
       std::vector<wid_t> workers_to_wake;
       {
-        auto left_locks = buffer_->BufferFramePage(left.PageID()).lock_state->Lock();
-        auto right_locks = buffer_->BufferFramePage(right.PageID()).lock_state->Lock();
+        auto left_locks = buffer_->BufferFramePage(left.PageID()).lock_state->LockAll();
+        auto right_locks = buffer_->BufferFramePage(right.PageID()).lock_state->LockAll();
         workers_to_wake = left_locks.MergeInto(right_locks);
       }
 
@@ -1121,7 +1122,7 @@ auto BTree::ReleaseInPageLock(std::span<const u8> key, pageid_t leaf_hint,
   Ensure(hint_lock_state != nullptr);
 
   {
-    auto guard = hint_lock_state->Lock();
+    auto guard = hint_lock_state->LockTable(key);
     if (guard.IsInMemory()) {
       auto workers_to_wake = guard.TryRelease(key, params);
       if (workers_to_wake.has_value()) {
@@ -1150,7 +1151,7 @@ auto BTree::ReleaseInPageLock(std::span<const u8> key, pageid_t leaf_hint,
 
         // A leaf: unchanged parent => no split/merge moved the key away from it since `child` was read,
         // and they can't do it now: they need the latch of its lock state
-        auto guard = lock_state->Lock();
+        auto guard = lock_state->LockTable(key);
         parent.ValidateOrRestart(true);
         if (guard.IsInMemory()) {
           return guard.Release(key, params);

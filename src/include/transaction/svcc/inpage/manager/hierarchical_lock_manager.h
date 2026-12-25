@@ -57,7 +57,7 @@ class HierarchicalLockManager : public InPageLockManager {
 
   /* Acquires the intention lock of the page if params are exclusive, then the lock of key */
   auto TryAcquireInPage(const LockableTuple *key, const LockAcquisitionParams &params, bool holds_shared,
-                        bool holds_page_lock, PageLockState::Guard &page_guard) -> LockAcquisitionResult;
+                        bool holds_page_lock, PageLockState::TableGuard &table_guard) -> LockAcquisitionResult;
 
   void ReleaseAllPageLocks(LocalState &state, timestamp_t txn_ts, wid_t worker_id);
 

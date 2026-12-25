@@ -31,10 +31,10 @@ auto HierarchicalLockManager::TryLockPage(pageid_t page_id, const LockPolicyPara
   bool is_page_valid;
   LockAcquisitionStatus status;
   {
-    auto page_guard = lock_state.Lock();
+    auto page_lock_guard = lock_state.LockPageLock();
     is_page_valid = validate_page();
     if (is_page_valid) {
-      status = page_guard.TryLockPage({PageLockMode::SHARED, policy.worker_id, policy.txn_ts});
+      status = page_lock_guard.TryLockPage({PageLockMode::SHARED, policy.worker_id, policy.txn_ts});
     }
   }
 
@@ -98,10 +98,10 @@ auto HierarchicalLockManager::TryLockKey(const LockableTuple *key, pageid_t page
   bool is_page_valid;
   LockAcquisitionResult result;
   {
-    auto page_guard = lock_state.Lock();
+    auto table_guard = lock_state.LockTable({key->key, key->key_len});
     is_page_valid = validate_page();
     if (is_page_valid) {
-      result = TryAcquireInPage(key, params, holds_shared, holds_page_lock, page_guard);
+      result = TryAcquireInPage(key, params, holds_shared, holds_page_lock, table_guard);
     }
   }
 
@@ -138,12 +138,12 @@ auto HierarchicalLockManager::TryLockKey(const LockableTuple *key, pageid_t page
 
 auto HierarchicalLockManager::TryAcquireInPage(const LockableTuple *key, const LockAcquisitionParams &params,
                                                bool holds_shared, bool holds_page_lock,
-                                               PageLockState::Guard &page_guard) -> LockAcquisitionResult {
+                                               PageLockState::TableGuard &table_guard) -> LockAcquisitionResult {
   const auto &[worker_id, txn_ts, exclusive] = params.policy;
 
   if (exclusive) {
     const auto page_status =
-      page_guard.TryLockPage({PageLockMode::INTENTION_EXCLUSIVE, worker_id, txn_ts, holds_page_lock});
+      table_guard.TryLockPage({PageLockMode::INTENTION_EXCLUSIVE, worker_id, txn_ts, holds_page_lock});
 
     if (page_status != LockAcquisitionStatus::ACQUIRED) {
       return {page_status, LockScope()};
@@ -151,10 +151,10 @@ auto HierarchicalLockManager::TryAcquireInPage(const LockableTuple *key, const L
   }
 
   const auto result =
-    page_guard.lock_table.TryAcquire({key->key, key->key_len}, params, LockScope(holds_shared, false));
+    table_guard.lock_table.TryAcquire({key->key, key->key_len}, params, LockScope(holds_shared, false));
 
   if (result.status == LockAcquisitionStatus::ABORT && exclusive) {
-    WakeWaiters(page_guard.UnlockPage({PageLockMode::INTENTION_EXCLUSIVE, worker_id, txn_ts}));
+    WakeWaiters(table_guard.UnlockPage({PageLockMode::INTENTION_EXCLUSIVE, worker_id, txn_ts}));
   }
 
   return result;
@@ -207,7 +207,7 @@ void HierarchicalLockManager::ReleaseAllPageLocks(LocalState &state, timestamp_t
 
     std::vector<wid_t> workers_to_wake;
     {
-      auto guard = lock_state->Lock();
+      auto guard = lock_state->LockPageLock();
       workers_to_wake = guard.UnlockPage({PageLockMode::SHARED, worker_id, txn_ts});
     }
 

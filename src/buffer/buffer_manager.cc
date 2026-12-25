@@ -344,8 +344,8 @@ void BufferManager::HandlePageFault(pageid_t page_id) {
   // SVCC in-page locking: bring back the locks spilled when the page was evicted
   auto lock_state = IsExtent(page_id) ? nullptr : frame_[page_id].lock_state.get();
   if (lock_state != nullptr) {
-    lock_state->Restore([&](transaction::svcc::inpage::PageLockTable &table) {
-      evicted_locks_->Restore(page_id, table);
+    lock_state->Restore([&](const transaction::svcc::inpage::EvictedLockStore::InsertLockFn &insert_lock) {
+      evicted_locks_->Restore(page_id, insert_lock);
     });
   }
 }

@@ -4,7 +4,9 @@
 #include "storage/btree/tree.h"
 #include "transaction/svcc/inpage/page_lock_table.h"
 
+#include <functional>
 #include <span>
+#include <vector>
 
 namespace leanstore::transaction::svcc::inpage {
 
@@ -13,12 +15,14 @@ namespace leanstore::transaction::svcc::inpage {
  */
 class EvictedLockStore {
  public:
+  using InsertLockFn = std::function<void(std::span<const u8> key, std::span<const u8> lock_raw_bytes)>;
+
   explicit EvictedLockStore(buffer::BufferManager *buffer);
 
   // Eviction of page
   void Spill(pageid_t pid, PageLockTable &table);
   // Restore of page
-  void Restore(pageid_t pid, PageLockTable &table);
+  void Restore(pageid_t pid, const InsertLockFn &insert_lock);
 
   /* Releases the lock of (pid, key) of the evicted page pid, which must be in the store; erases it once free.
    * Returns the waiters to wake up */

@@ -25,11 +25,11 @@ auto NextKeyLockManager::TryLockOrWait(const LockableTuple *key, pageid_t page_i
   if (!wanted_lock_scope.IsEmpty()) {
     bool is_page_valid;
     {
-      auto page_guard = lock_state.Lock();
+      auto table_guard = lock_state.LockTable({key->key, key->key_len});
       is_page_valid = validate_page();
       if (is_page_valid) {
-        result = page_guard.lock_table.TryAcquire({key->key, key->key_len}, {params.policy, wanted_lock_scope},
-                                                  upgrade_lock_scope);
+        result = table_guard.lock_table.TryAcquire({key->key, key->key_len}, {params.policy, wanted_lock_scope},
+                                                   upgrade_lock_scope);
       }
     }
 

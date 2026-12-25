@@ -66,9 +66,7 @@ void EvictedLockStore::Spill(pageid_t pid, PageLockTable &table) {
   });
 }
 
-void EvictedLockStore::Restore(pageid_t pid, PageLockTable &table) {
-  Ensure(table.IsEmpty());
-
+void EvictedLockStore::Restore(pageid_t pid, const InsertLockFn &insert_lock) {
   auto prefix = StoreKey(pid, {});
 
   auto extraction_result = tree_.ExtractAscending(
@@ -77,7 +75,7 @@ void EvictedLockStore::Restore(pageid_t pid, PageLockTable &table) {
       return IsKeyOfPage(stored_key, pid);
     },
     [&](std::span<const u8> stored_key, std::span<const u8> payload) {
-      table.InsertRawBytesLock(stored_key.subspan(PID_BYTES), payload);
+      insert_lock(stored_key.subspan(PID_BYTES), payload);
     });
 
   Ensure(extraction_result == OpResult::OK);

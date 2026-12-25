@@ -4,8 +4,8 @@
 
 namespace leanstore::transaction::svcc::inpage {
 
-auto PageLockState::Guard::TryRelease(std::span<const u8> key,
-                                      LockReleaseParams params) -> std::optional<std::vector<wid_t>> {
+auto PageLockState::TableGuard::TryRelease(std::span<const u8> key,
+                                           LockReleaseParams params) -> std::optional<std::vector<wid_t>> {
   auto workers_to_wake = lock_table.TryRelease(key, params);
   if (!workers_to_wake.has_value()) {
     return std::nullopt;
@@ -20,9 +20,14 @@ auto PageLockState::Guard::TryRelease(std::span<const u8> key,
 auto PageLockState::Guard::SplitInto(timestamp_t txn_ts, bool holds_shared, Guard &right,
                                      std::span<const u8> separator,
                                      const ComparisonLambda &cmp) -> std::vector<wid_t> {
+  auto &left_tables = owner_.tables_;
+  auto &right_tables = right.owner_.tables_;
+
   if (!IsHierarchicalLocking()) {
-    lock_table.MoveLocksAboveInto(
-      separator, cmp, right.lock_table, [](const auto &) {}, [](const auto &) {});
+    for (size_t i = 0; i < left_tables.size(); i++) {
+      left_tables[i].MoveLocksAboveInto(
+        separator, cmp, right_tables[i], [](const auto &) {}, [](const auto &) {});
+    }
     return {};
   }
 
@@ -36,10 +41,12 @@ auto PageLockState::Guard::SplitInto(timestamp_t txn_ts, bool holds_shared, Guar
   left_lock.Reset(txn_ts, holds_shared);
   right_lock.Reset(txn_ts, holds_shared);
 
-  lock_table.MoveLocksAboveInto(
-    separator, cmp, right.lock_table,
-    [&](const auto &key_lock) { left_lock.AddIntentionsOfKeyLock(key_lock); },
-    [&](const auto &key_lock) { right_lock.AddIntentionsOfKeyLock(key_lock); });
+  for (size_t i = 0; i < left_tables.size(); i++) {
+    left_tables[i].MoveLocksAboveInto(
+      separator, cmp, right_tables[i],
+      [&](const auto &key_lock) { left_lock.AddIntentionsOfKeyLock(key_lock); },
+      [&](const auto &key_lock) { right_lock.AddIntentionsOfKeyLock(key_lock); });
+  }
 
   return workers_to_wake;
 }
@@ -55,11 +62,13 @@ auto PageLockState::Guard::CanMergeInto(Guard &right, PageLockMergeParams params
     return true;
   }
 
-  return lock_table.IsRangeLockFree(left_upper_fence);
+  return owner_.tables_[GetTableIndex(left_upper_fence)].IsRangeLockFree(left_upper_fence);
 }
 
 auto PageLockState::Guard::MergeInto(Guard &right) -> std::vector<wid_t> {
-  lock_table.MergeInto(right.lock_table);
+  for (size_t i = 0; i < owner_.tables_.size(); i++) {
+    owner_.tables_[i].MergeInto(right.owner_.tables_[i]);
+  }
 
   if (!IsHierarchicalLocking()) {
     return {};
