@@ -99,10 +99,12 @@ auto TransactionManager::ParseIsolationLevel(const std::string &str) -> Isolatio
 }
 
 void TransactionManager::StartTransaction(Transaction::Type next_tx_type, timestamp_t next_tx_arrival_time,
-                                          IsolationLevel next_tx_isolation_level, Transaction::Mode next_tx_mode) {
+                                          IsolationLevel next_tx_isolation_level, Transaction::Mode next_tx_mode,
+                                          timestamp_t fixed_start_ts) {
   auto &txn = Transaction::active_txn;
   Ensure(!txn.IsRunning());
-  txn.Initialize(this, global_clock++, next_tx_type, next_tx_isolation_level, next_tx_mode);
+  const timestamp_t start_ts = (fixed_start_ts > 0) ? fixed_start_ts : global_clock++;
+  txn.Initialize(this, start_ts, next_tx_type, next_tx_isolation_level, next_tx_mode);
   if (FLAGS_txn_debug) {
     txn.stats.start        = tsctime::ReadTSC();
     txn.stats.arrival_time = (next_tx_arrival_time > 0) ? next_tx_arrival_time : txn.stats.start;

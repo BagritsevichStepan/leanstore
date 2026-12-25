@@ -92,14 +92,15 @@ auto main(int argc, char **argv) -> int {
       while (keep_running.load()) {
         int w_id = (FLAGS_tpcc_warehouse_affinity) ? (thread_id % FLAGS_tpcc_warehouse_count) + 1
                                                    : UniformRand(1, FLAGS_tpcc_warehouse_count);
-        db->StartTransaction(tpcc->NextTransactionArrivalTime([&]() { db->CheckDuringIdle(); }));
+        const auto arrival_time = tpcc->NextTransactionArrivalTime([&]() { db->CheckDuringIdle(); });
+        const auto random_state = RandomGenerator::GetState();
 
-        try {
-          tpcc->ExecuteTransaction(w_id);
-          db->CommitTransaction();  // success path
-        } catch (leanstore::ex::AbortTransaction &e) {
-          db->AbortTransaction();  // failure path
-        }
+        db->ExecuteTransaction(
+          [&]() {
+            RandomGenerator::SetState(random_state);
+            tpcc->ExecuteTransaction(w_id);
+          },
+          arrival_time);
       }
     });
   }

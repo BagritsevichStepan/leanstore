@@ -177,15 +177,20 @@ struct YCSBWorkload : public YCSBWorkloadInterface {
   }
 
   void ExecuteTransaction(UInteger w_id) override {
+    std::vector<std::pair<UInteger, bool>> operations;
+    operations.reserve(FLAGS_ycsb_ops_per_txn);
     for (auto op = 0U; op < FLAGS_ycsb_ops_per_txn; op++) {
-      ExecuteOperation(w_id);
+      const auto access_key = static_cast<UInteger>(zipf_generator.Rand());
+      operations.emplace_back(access_key, UniformRand(1, 100) <= read_ratio);
+    }
+
+    for (const auto &[access_key, is_read_txn] : operations) {
+      ExecuteOperation(w_id, access_key, is_read_txn);
     }
   }
 
-  void ExecuteOperation(UInteger w_id) {
-    auto access_key  = static_cast<UInteger>(zipf_generator.Rand());
-    auto is_read_txn = UniformRand(1, 100) <= read_ratio;
-    auto payload     = payloads[w_id].get();
+  void ExecuteOperation(UInteger w_id, UInteger access_key, bool is_read_txn) {
+    auto payload = payloads[w_id].get();
 
     // Transaction without Blob rep
     if (!enable_blob_rep) {

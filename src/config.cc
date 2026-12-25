@@ -70,6 +70,8 @@ DEFINE_string(txn_inpage_lock_granularity, "nextkey",
 DEFINE_string(txn_default_isolation_level, "ru",
               "The serializable mode used in LeanStore, only support two following modes"
               "(ru: READ_UNCOMMITTED, ser: SERIALIZABLE)");
+DEFINE_bool(txn_retry_backoff, false,
+            "Whether an aborted transaction pauses before its retry");
 
 /* Configuration for commit processing subsystem */
 DEFINE_uint32(txn_commit_group_size, 2,

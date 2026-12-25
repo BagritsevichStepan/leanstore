@@ -59,7 +59,7 @@ auto ZipfGenerator::Rand() -> int {
   double z;
 
   // Pull a uniform random number (0 < z < 1)
-  do { z = drand48(); } while ((z == 0) || (z == 1));
+  do { z = static_cast<double>(mt_generator.Rand() >> 11) * 0x1.0p-53; } while (z == 0);
 
   // Map z to the value
   int low  = 1;
@@ -85,6 +85,10 @@ auto RandomGenerator::GetRandU64(u64 min, u64 max) -> u64 {
 }
 
 auto RandomGenerator::GetRandU64() -> u64 { return mt_generator.Rand(); }
+
+auto RandomGenerator::GetState() -> MersenneTwister { return mt_generator; }
+
+void RandomGenerator::SetState(const MersenneTwister &state) { mt_generator = state; }
 
 void RandomGenerator::GetRandRepetitiveString(u8 *dst, u64 rep_size, u64 size) {
   if (rep_size > size) { rep_size = size; }

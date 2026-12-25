@@ -32,6 +32,7 @@ DECLARE_bool(wal_enable_recovery);
 DECLARE_uint32(wal_recovery_threads);
 // -------------------------------------------------------------------------------------
 DECLARE_bool(txn_debug);
+DECLARE_bool(txn_retry_backoff);
 DECLARE_bool(txn_mvcc);
 DECLARE_bool(txn_lock_inpage);
 DECLARE_string(txn_inpage_lock_policy);

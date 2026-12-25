@@ -1,4 +1,5 @@
 #include "leanstore/leanstore.h"
+#include "common/rand.h"
 #include "common/utils.h"
 #include "leanstore/config.h"
 #include "storage/btree/tree.h"
@@ -16,12 +17,16 @@
 #include <iostream>
 #include <memory>
 #include <new>
+#include <random>
 #include <ranges>
 #include <span>
 
 namespace leanstore {
 
 namespace {
+
+constexpr u64 FIRST_MAX_RETRY_PAUSE_NS = 2000;
+constexpr u64 MAX_RETRY_PAUSE_NS = 64000;
 
 /* Resident memory of the process, including the buffer pool */
 auto ResidentSetMB() -> float {
@@ -30,6 +35,15 @@ auto ResidentSetMB() -> float {
   u64 resident = 0;
   statm >> size >> resident;
   return static_cast<float>(resident * sysconf(_SC_PAGESIZE)) / MB;
+}
+
+void PauseRandomly(u64 max_pause_ns) {
+  const auto start = tsctime::ReadTSC();
+  const auto pause_ns = std::uniform_int_distribution<u64>(0, max_pause_ns)(RandomGenerator::prng);
+
+  while (tsctime::TscDifferenceNs(start, tsctime::ReadTSC()) < pause_ns) {
+    AsmYield();
+  }
 }
 
 } // namespace
@@ -235,24 +249,55 @@ auto LeanStore::RetrieveIndex(const std::type_index &relation) -> KVInterface * 
 }
 
 void LeanStore::StartTransaction(timestamp_t txn_arrival_time, Transaction::Mode tx_mode,
-                                 const std::string &tx_isolation_level) {
+                                 const std::string &tx_isolation_level, timestamp_t fixed_start_ts) {
   transaction_manager->StartTransaction(Transaction::Type::USER, txn_arrival_time,
                                         transaction::TransactionManager::ParseIsolationLevel(tx_isolation_level),
-                                        tx_mode);
+                                        tx_mode, fixed_start_ts);
 }
 
-void LeanStore::CommitTransaction() {
+auto LeanStore::CommitTransaction() -> bool {
   if (!transaction_manager->ValidateReadSet()) {
     AbortTransaction();
-    return;
+    return false;
   }
   transaction_manager->CommitTransaction();
   blob_manager->UnloadAllBlobs();
+  return true;
 }
 
 void LeanStore::AbortTransaction() {
   transaction_manager->AbortTransaction();
   blob_manager->UnloadAllBlobs();
+}
+
+auto LeanStore::ExecuteTransaction(const std::function<void()> &transaction_body, timestamp_t txn_arrival_time) -> bool {
+  timestamp_t fixed_start_ts = 0;
+  u64 max_pause_ns = FIRST_MAX_RETRY_PAUSE_NS;
+
+  while (is_running.load()) {
+    StartTransaction(txn_arrival_time, Transaction::Mode::OLTP, FLAGS_txn_default_isolation_level, fixed_start_ts);
+
+    if (!transaction::IsMvcc()) {
+      fixed_start_ts = Transaction::active_txn.start_ts;
+    }
+
+    try {
+      transaction_body();
+
+      if (CommitTransaction()) {
+        return true;
+      }
+    } catch (const ex::AbortTransaction &) {
+      AbortTransaction();
+    }
+
+    if (FLAGS_txn_retry_backoff) {
+      PauseRandomly(max_pause_ns);
+      max_pause_ns = std::min(2 * max_pause_ns, MAX_RETRY_PAUSE_NS);
+    }
+  }
+
+  return false;
 }
 
 // -------------------------------------------------------------------------------------
@@ -288,7 +333,7 @@ void LeanStore::StartProfilingThread() {
     auto cnt           = 0UL;
     auto commit_exec   = 0UL;
     auto commit_rounds = 0UL;
-    
+
     // A sample every second on a fixed schedule: the time spent on a sample doesn't delay the next one
     auto start = std::chrono::steady_clock::now();
     auto next_tick = start;

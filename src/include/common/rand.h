@@ -45,6 +45,9 @@ class RandomGenerator {
   static auto GetRandU64() -> u64;
   static thread_local std::minstd_rand prng;
 
+  static auto GetState() -> MersenneTwister;
+  static void SetState(const MersenneTwister &state);
+
   // ATTENTION: interval [min, max)
   template <typename T>
   static auto GetRand(T min, T max) -> T {

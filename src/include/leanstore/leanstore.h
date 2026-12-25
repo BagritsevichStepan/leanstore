@@ -16,6 +16,7 @@
 #include "storage/btree/tree.h"
 #include "transaction/transaction_manager.h"
 
+#include <functional>
 #include <random>
 #include <string>
 #include <thread>
@@ -64,9 +65,11 @@ class LeanStore {
 
   // Convenient txn helpers
   void StartTransaction(timestamp_t txn_arrival_time = 0, Transaction::Mode tx_mode = Transaction::Mode::OLTP,
-                        const std::string &tx_isolation_level = FLAGS_txn_default_isolation_level);
-  void CommitTransaction();
+                        const std::string &tx_isolation_level = FLAGS_txn_default_isolation_level,
+                        timestamp_t fixed_start_ts = 0);
+  auto CommitTransaction() -> bool;
   void AbortTransaction();
+  auto ExecuteTransaction(const std::function<void()> &transaction_body, timestamp_t txn_arrival_time = 0) -> bool;
 
   // Utilities for benchmarking
   auto AllocatedSize() -> float;

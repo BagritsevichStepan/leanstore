@@ -53,12 +53,13 @@ auto main(int argc, char **argv) -> int {
 
   // YCSB loader
   if (!FLAGS_wal_enable_recovery) {
+    const std::string load_isolation_level = FLAGS_txn_lock_inpage ? "ru" : FLAGS_txn_default_isolation_level;
     std::atomic<UInteger> w_id_loader = 0;
     tbb::parallel_for(tbb::blocked_range<Integer>(1, FLAGS_ycsb_record_count + 1),
                       [&](const tbb::blocked_range<Integer> &range) {
                         auto w_id = (++w_id_loader) % FLAGS_worker_count;
                         db->worker_pool.ScheduleAsyncJob(w_id, [&, w_id, range]() {
-                          db->StartTransaction();
+                          db->StartTransaction(0, leanstore::Transaction::Mode::OLTP, load_isolation_level);
                           ycsb->LoadInitialData(w_id, range);
                           db->CommitTransaction();
                         });
@@ -83,13 +84,15 @@ auto main(int argc, char **argv) -> int {
   for (size_t w_id = 0; w_id < FLAGS_worker_count; w_id++) {
     db->worker_pool.ScheduleAsyncJob(w_id, [&, w_id]() {
       while (keep_running.load()) {
-        db->StartTransaction(ycsb->NextTransactionArrivalTime([&]() { db->CheckDuringIdle(); }));
-        try {
-          ycsb->ExecuteTransaction(w_id);
-          db->CommitTransaction();  // success path
-        } catch (leanstore::ex::AbortTransaction &e) {
-          db->AbortTransaction();  // failure path, e.g. No-Wait lock conflict
-        }
+        const auto arrival_time = ycsb->NextTransactionArrivalTime([&]() { db->CheckDuringIdle(); });
+        const auto random_state = RandomGenerator::GetState();
+
+        db->ExecuteTransaction(
+          [&]() {
+            RandomGenerator::SetState(random_state);
+            ycsb->ExecuteTransaction(w_id);
+          },
+          arrival_time);
       }
     });
   }
