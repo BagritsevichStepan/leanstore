@@ -1,7 +1,9 @@
 #pragma once
 
+#include "common/constants.h"
 #include "transaction/svcc/inpage/manager/inpage_lock_manager.h"
 
+#include <array>
 #include <utility>
 
 namespace leanstore::transaction::svcc::inpage {
@@ -11,18 +13,16 @@ namespace leanstore::transaction::svcc::inpage {
  */
 class NextKeyLockManager : public InPageLockManager {
  public:
-  auto TryLock(const LockableTuple *key, pageid_t page_id, const LockAcquisitionParams &params,
-               std::span<const u8> undo_payload,
-               PageLockState::Guard &page_guard) -> LockAcquisitionStatus override;
-
-  void AddAwaitedLock(const LockableTuple *key, pageid_t page_id, const LockAcquisitionParams &params) override;
-
   void ReleaseAllLocks(timestamp_t txn_ts, wid_t worker_id, const UndoFn &undo_cb,
                        const ReleaseLockFn &release_lock_cb) override;
 
   auto EmptyLocalSet() -> bool override;
 
  private:
+  auto TryLockOrWait(const LockableTuple *key, pageid_t page_id, const LockAcquisitionParams &params,
+                     std::span<const u8> undo_payload, PageLockState &lock_state,
+                     const ValidatePageFn &validate_page) -> LockAcquisitionStatus override;
+
   struct HeldKeyLock {
     std::span<const u8> undo_payload;
     pageid_t page_hint;
@@ -31,22 +31,27 @@ class NextKeyLockManager : public InPageLockManager {
     bool has_undo;
 
     auto PrepareWantedAndUpgradeScopes(const LockAcquisitionParams &params) const -> std::pair<LockScope, LockScope>;
+    auto NeedsUndo(const LockAcquisitionParams &params) const -> bool;
   };
 
-  using HeldKeys = phmap::flat_hash_map<const LockableTuple *, HeldKeyLock, LockableTuple::HashPtr,
-                                        LockableTuple::EqualPtr>;
+  using HeldKeys = phmap::flat_hash_map<const LockableTuple *, HeldKeyLock, detail::LockableTupleHash,
+                                        detail::LockableTupleEqual>;
 
-  auto InsertHeldKey(const LockableTuple *key, size_t hash) -> HeldKeys::iterator;
+  /* The data of the running transaction of a worker */
+  struct alignas(CPU_CACHELINE_SIZE) LocalState {
+    detail::TxnArena arena;
+    HeldKeys held_keys;
+  };
 
-  void AddGrantedLock(HeldKeys::iterator held_key_it, pageid_t page_id, LockScope granted_lock_scope,
-                      bool exclusive);
+  /* The state of the calling worker */
+  auto GetLocalState() -> LocalState &;
 
-  static thread_local inline HeldKeys held_keys;
+  std::array<LocalState, MAX_NUMBER_OF_WORKER> local_states_;
 };
 
 // Implementation
 inline auto NextKeyLockManager::EmptyLocalSet() -> bool {
-  return held_keys.empty();
+  return GetLocalState().held_keys.empty();
 }
 
 }  // namespace leanstore::transaction::svcc::inpage

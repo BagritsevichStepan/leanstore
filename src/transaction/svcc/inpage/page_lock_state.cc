@@ -60,7 +60,6 @@ auto PageLockState::Guard::CanMergeInto(Guard &right, PageLockMergeParams params
 
 auto PageLockState::Guard::MergeInto(Guard &right) -> std::vector<wid_t> {
   lock_table.MergeInto(right.lock_table);
-  lock_table = PageLockTable();
 
   if (!IsHierarchicalLocking()) {
     return {};

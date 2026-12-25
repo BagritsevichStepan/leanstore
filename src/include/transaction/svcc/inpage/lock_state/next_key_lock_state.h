@@ -49,12 +49,12 @@ auto NextKeyLockState<LockState>::TryAcquire(const LockAcquisitionParams &params
 
   if (params.scope.CoversRange()) {
     result = range_.TryAcquire(params.policy, upgrade_scope.CoversRange());
-    range_acquired = (result == LockAcquisitionStatus::ACQUIRED);
+    range_acquired = (result != LockAcquisitionStatus::ABORT);
   }
 
   if (result == LockAcquisitionStatus::ACQUIRED && params.scope.CoversExactKey()) {
     result = exact_key_.TryAcquire(params.policy, upgrade_scope.CoversExactKey());
-    exact_key_acquired = (result == LockAcquisitionStatus::ACQUIRED);
+    exact_key_acquired = (result != LockAcquisitionStatus::ABORT);
   }
 
   return {result, LockScope(exact_key_acquired, range_acquired)};

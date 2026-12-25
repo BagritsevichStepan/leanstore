@@ -8,11 +8,8 @@
 #include "transaction/cc_mode.h"
 #include "transaction/mvcc/lock_manager.h"
 #include "transaction/svcc/inpage/manager/inpage_lock_manager.h"
-#include "transaction/svcc/inpage/page_lock_state.h"
-#include "transaction/svcc/inpage/page_lock_table.h"
 
 #include <array>
-#include <optional>
 #include <stdexcept>
 #include <type_traits>
 
@@ -22,13 +19,8 @@ using transaction::IsSvccInPageLock;
 using transaction::IsolationLevel;
 using transaction::LockableTuple;
 using transaction::svcc::inpage::IsHierarchicalLocking;
-using transaction::svcc::inpage::LockAcquisitionParams;
-using transaction::svcc::inpage::LockAcquisitionStatus;
 using transaction::svcc::inpage::LockPolicyParams;
 using transaction::svcc::inpage::LockScope;
-using transaction::svcc::inpage::PageLockState;
-
-inline constexpr u32 MAX_IN_PAGE_LOCK_WAITS = 8;
 
 template <class PageClass>
 PageGuard<PageClass>::PageGuard() : PageGuard<PageClass>(nullptr, 0, GuardMode::MOVED) {}
@@ -76,12 +68,12 @@ auto PageGuard<PageClass>::OwnTuple(leng_t tree_id, std::span<u8> key) -> bool {
 }
 
 template <class PageClass>
-void PageGuard<PageClass>::ValidateOrRestart([[maybe_unused]] bool auto_moved) {}
+auto PageGuard<PageClass>::Validate() -> bool {
+  return true;
+}
 
 template <class PageClass>
-void PageGuard<PageClass>::WaitForInPageLock([[maybe_unused]] wid_t worker_id) {
-  UnreachableCode();
-}
+void PageGuard<PageClass>::ValidateOrRestart([[maybe_unused]] bool auto_moved) {}
 
 template <class PageClass>
 auto PageGuard<PageClass>::LockInPage(std::span<const InPageLockRequest> requests, std::span<u8> undo_payload,
@@ -96,38 +88,11 @@ auto PageGuard<PageClass>::LockInPage(std::span<const InPageLockRequest> request
 
   auto &txn = TM::active_txn;
   auto *lock_manager = txn.InPageLockManager();
-
   const LockPolicyParams policy{txn.worker_id, txn.start_ts, exclusive};
-  const auto undo_payload_copy = leanstore::transaction::svcc::inpage::InPageLockManager::CopyUndoPayload(undo_payload);
 
-  std::optional<PageLockState::Guard> guard{lock_state->Lock()};
-  ValidateOrRestart(false);
-
-  u32 wait_count = 0;
-
-  for (const auto &request : requests) {
-    const LockAcquisitionParams params{policy, request.second};
-
-    auto result = lock_manager->TryLock(request.first, page_id_, params, undo_payload_copy, *guard);
-
-    while (result == LockAcquisitionStatus::MUST_WAIT) {
-      guard.reset();
-
-      WaitForInPageLock(txn.worker_id);
-      lock_manager->AddAwaitedLock(request.first, page_id_, params);
-
-      wait_count++;
-      if (wait_count == MAX_IN_PAGE_LOCK_WAITS) {
-        return false;
-      }
-
-      guard.emplace(lock_state->Lock());
-      ValidateOrRestart(false);
-
-      result = lock_manager->TryLock(request.first, page_id_, params, undo_payload_copy, *guard);
-    }
-
-    if (result != LockAcquisitionStatus::ACQUIRED) {
+  for (const auto &[key, scope] : requests) {
+    if (!lock_manager->TryLock(key, page_id_, {policy, scope}, undo_payload, *lock_state,
+                               [this] { return Validate(); })) {
       return false;
     }
   }

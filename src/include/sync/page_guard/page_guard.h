@@ -42,6 +42,8 @@ class PageGuard {
   auto PageID() -> pageid_t;
   auto GSN() -> timestamp_t;
 
+  /* Returns false if the page may have changed since the guard was taken, never waits */
+  virtual auto Validate() -> bool;
   /* Throws RestartException if the page may have changed since the guard was taken, never waits */
   virtual void ValidateOrRestart(bool auto_moved = true);
 
@@ -113,14 +115,11 @@ class PageGuard {
  protected:
   /* SVCC in-page locking */
   using InPageLockRequest = std::pair<const transaction::LockableTuple *, transaction::svcc::inpage::LockScope>;
-  /* Acquires the asked components of every request under one latch, undo_payload belongs to the first one */
+  /* Acquires the asked components of every request */
   auto LockInPage(std::span<const InPageLockRequest> requests, std::span<u8> undo_payload, bool exclusive) -> bool;
   /* Acquires the range component of the lock of the key that owns the gap at pos */
   auto LockGapOwnerInPage(leng_t tree_id, leng_t pos, const transaction::LockableTuple *exact_key,
                           std::span<u8> undo_payload, bool exclusive) -> bool;
-
-  /* Waits until a holder grants the lock this worker was queued for */
-  virtual void WaitForInPageLock(wid_t worker_id);
 
   buffer::BufferManager *buffer_;  // Buffer Manager
   pageid_t page_id_;               // The ID of the Page

@@ -27,17 +27,9 @@ auto NoWaitHierarchicalLock::TryAcquire(const PageLockAcquisitionParams &params)
 
 auto NoWaitHierarchicalLock::Release(PageLockReleaseParams params) -> std::vector<wid_t> {
   switch (params.held_lock_mode) {
-    case PageLockMode::INTENTION_EXCLUSIVE: {
-      auto owner = intention_exclusive_owners_.Find(params.worker_id);
-      Ensure(owner != intention_exclusive_owners_.End() && owner->second > 0);
-
-      owner->second--;
-      
-      if (owner->second == 0) {
-        intention_exclusive_owners_.Remove(owner);
-      }
+    case PageLockMode::INTENTION_EXCLUSIVE:
+      RemoveIntentionExclusive(params.worker_id);
       break;
-    }
     case PageLockMode::SHARED:
       Ensure(shared_count_ > 0);
       shared_count_--;

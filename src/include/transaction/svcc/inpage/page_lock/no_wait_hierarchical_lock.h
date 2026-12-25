@@ -2,7 +2,6 @@
 
 #include "common/exceptions.h"
 #include "common/typedefs.h"
-#include "transaction/svcc/inpage/detail/worker_flat_map.h"
 #include "transaction/svcc/inpage/lock_policy.h"
 #include "transaction/svcc/inpage/lock_state/no_wait_lock_state.h"
 #include "transaction/svcc/inpage/page_lock/page_lock_mode.h"
@@ -33,12 +32,15 @@ class NoWaitHierarchicalLock {
   void AddIntentionsOfKeyLock(const NoWaitLockState &key_lock);
 
  private:
-  void AddIntentionExclusive(wid_t worker_id);
+  void AddIntentionExclusive(u64 worker_id);
+  void RemoveIntentionExclusive(u64 worker_id);
 
   auto HasForeignShared(bool own_shared) const -> bool;
-  auto HasForeignIntentionExclusive(wid_t asking_worker_id) const -> bool;
+  auto HasForeignIntentionExclusive(u64 asking_worker_id) const -> bool;
 
-  detail::WorkerFlatMap<u16> intention_exclusive_owners_;
+  u64 intention_exclusive_owners_sum_{0};
+  u64 intention_exclusive_owners_square_sum_{0};
+  u32 intention_exclusive_count_{0};
   u16 shared_count_{0};
 };
 
@@ -62,16 +64,15 @@ inline auto NoWaitHierarchicalLock::GetWaiters() const -> std::vector<wid_t> {
 }
 
 inline auto NoWaitHierarchicalLock::MergeInto(NoWaitHierarchicalLock &right) -> std::vector<wid_t> {
-  intention_exclusive_owners_.ForEach([&](wid_t worker_id, u16 count) {
-    right.intention_exclusive_owners_.GetOrInsert(worker_id) += count;
-  });
+  right.intention_exclusive_owners_sum_ += intention_exclusive_owners_sum_;
+  right.intention_exclusive_owners_square_sum_ += intention_exclusive_owners_square_sum_;
+  right.intention_exclusive_count_ += intention_exclusive_count_;
 
   if (shared_count_ > 0) {
     right.shared_count_ = 1;
   }
 
-  intention_exclusive_owners_ = {};
-  shared_count_ = 0;
+  *this = NoWaitHierarchicalLock();
 
   return {};
 }
@@ -83,19 +84,28 @@ inline void NoWaitHierarchicalLock::AddIntentionsOfKeyLock(const NoWaitLockState
   }
 }
 
-inline void NoWaitHierarchicalLock::AddIntentionExclusive(wid_t worker_id) {
-  auto &count = intention_exclusive_owners_.GetOrInsert(worker_id);
-  Ensure(count < std::numeric_limits<u16>::max());
-  count++;
+inline void NoWaitHierarchicalLock::AddIntentionExclusive(u64 worker_id) {
+  Ensure(intention_exclusive_count_ < std::numeric_limits<u32>::max());
+  intention_exclusive_owners_sum_ += worker_id;
+  intention_exclusive_owners_square_sum_ += worker_id * worker_id;
+  intention_exclusive_count_++;
+}
+
+inline void NoWaitHierarchicalLock::RemoveIntentionExclusive(u64 worker_id) {
+  Ensure(intention_exclusive_count_ > 0);
+  intention_exclusive_owners_sum_ -= worker_id;
+  intention_exclusive_owners_square_sum_ -= worker_id * worker_id;
+  intention_exclusive_count_--;
 }
 
 inline auto NoWaitHierarchicalLock::HasForeignShared(bool own_shared) const -> bool {
   return shared_count_ > (own_shared ? 1U : 0U);
 }
 
-inline auto NoWaitHierarchicalLock::HasForeignIntentionExclusive(wid_t asking_worker_id) const -> bool {
-  const auto owners_count = intention_exclusive_owners_.Size();
-  return owners_count >= 2 || (owners_count == 1 && !intention_exclusive_owners_.Contains(asking_worker_id));
+inline auto NoWaitHierarchicalLock::HasForeignIntentionExclusive(u64 asking_worker_id) const -> bool {
+  const u64 own_sum = intention_exclusive_count_ * asking_worker_id;
+  return intention_exclusive_owners_sum_ != own_sum ||
+         intention_exclusive_owners_square_sum_ != own_sum * asking_worker_id;
 }
 
 }  // namespace leanstore::transaction::svcc::inpage

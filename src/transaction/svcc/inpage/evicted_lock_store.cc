@@ -77,7 +77,7 @@ void EvictedLockStore::Restore(pageid_t pid, PageLockTable &table) {
       return IsKeyOfPage(stored_key, pid);
     },
     [&](std::span<const u8> stored_key, std::span<const u8> payload) {
-      table.AddLock(stored_key.subspan(PID_BYTES), payload);
+      table.InsertRawBytesLock(stored_key.subspan(PID_BYTES), payload);
     });
 
   Ensure(extraction_result == OpResult::OK);
