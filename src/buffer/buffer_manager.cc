@@ -103,7 +103,7 @@ BufferManager::~BufferManager() {
   for (pageid_t pid = 0; pid < alloc_cnt_.load(); pid++) {
     frame_[pid].lock_state.reset();
   }
-  
+
   close(blockfd_);
 }
 
@@ -248,7 +248,9 @@ void BufferManager::MarkModified(pageid_t page_id) {
     return;
   }
 
-  frame_[page_id].last_written_gsn = 0;
+  if (frame_[page_id].last_written_gsn != 0) {
+    frame_[page_id].last_written_gsn = 0;
+  }
 }
 
 auto BufferManager::BufferFramePage(pageid_t page_id) -> buffer::BufferFrame & { return frame_[page_id]; }
@@ -313,7 +315,7 @@ auto BufferManager::AllocPage(bool system) -> storage::Page * {
   if (pid >= virtual_cnt_) {
     throw leanstore::ex::GenericException("No page ids left for the database: raise --bm_virtual_gb");
   }
-  
+
   PAGE_FAULT(pid, 1);
   NEW_ALLOC_PAGE(pid);
   resident_set_.Insert(pid);
