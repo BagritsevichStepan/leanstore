@@ -13,14 +13,14 @@
 namespace leanstore::transaction::svcc::inpage::detail {
 
 /**
- * @brief Allocates nodes of one type from chunks of NODES_PER_CHUNK nodes.
+ * @brief Allocates nodes of one type from chunks of NodesPerChunk nodes.
  *
  * Any thread may free a node. A thread keeps at most two batches of free nodes,
  * the others are shared by all threads.
  *
  * Chunks are reused, but never returned to the system.
  */
-template <class Node, size_t NODES_PER_CHUNK>
+template <class Node, size_t NodesPerChunk>
 class NodePool {
  public:
   template <class... Args>
@@ -71,20 +71,20 @@ class NodePool {
 };
 
 // Implementation
-template <class Node, size_t NODES_PER_CHUNK>
+template <class Node, size_t NodesPerChunk>
 template <class... Args>
-auto NodePool<Node, NODES_PER_CHUNK>::New(Args &&...args) -> Node * {
+auto NodePool<Node, NodesPerChunk>::New(Args &&...args) -> Node * {
   return new (Allocate()) Node{std::forward<Args>(args)...};
 }
 
-template <class Node, size_t NODES_PER_CHUNK>
-void NodePool<Node, NODES_PER_CHUNK>::Delete(Node *node) {
+template <class Node, size_t NodesPerChunk>
+void NodePool<Node, NodesPerChunk>::Delete(Node *node) {
   std::destroy_at(node);
   Free(node);
 }
 
-template <class Node, size_t NODES_PER_CHUNK>
-auto NodePool<Node, NODES_PER_CHUNK>::Allocate() -> void * {
+template <class Node, size_t NodesPerChunk>
+auto NodePool<Node, NodesPerChunk>::Allocate() -> void * {
   auto &local = GetLocalPool();
 
   if (local.current_batch.size == 0) {
@@ -97,11 +97,11 @@ auto NodePool<Node, NODES_PER_CHUNK>::Allocate() -> void * {
   return node;
 }
 
-template <class Node, size_t NODES_PER_CHUNK>
-void NodePool<Node, NODES_PER_CHUNK>::Free(void *node) {
+template <class Node, size_t NodesPerChunk>
+void NodePool<Node, NodesPerChunk>::Free(void *node) {
   auto &local = GetLocalPool();
 
-  if (local.current_batch.size == NODES_PER_CHUNK) {
+  if (local.current_batch.size == NodesPerChunk) {
     if (local.spare_batch.size > 0) {
       GetSharedPool().PutBatch(local.spare_batch);
     }
@@ -112,8 +112,8 @@ void NodePool<Node, NODES_PER_CHUNK>::Free(void *node) {
   local.current_batch.size++;
 }
 
-template <class Node, size_t NODES_PER_CHUNK>
-auto NodePool<Node, NODES_PER_CHUNK>::SharedPool::TakeBatch() -> Batch {
+template <class Node, size_t NodesPerChunk>
+auto NodePool<Node, NodesPerChunk>::SharedPool::TakeBatch() -> Batch {
   sync::HybridGuard guard(&latch_, sync::GuardMode::EXCLUSIVE);
   if (batches_.empty()) {
     return AllocateChunk();
@@ -124,26 +124,26 @@ auto NodePool<Node, NODES_PER_CHUNK>::SharedPool::TakeBatch() -> Batch {
   return batch;
 }
 
-template <class Node, size_t NODES_PER_CHUNK>
-void NodePool<Node, NODES_PER_CHUNK>::SharedPool::PutBatch(Batch batch) {
+template <class Node, size_t NodesPerChunk>
+void NodePool<Node, NodesPerChunk>::SharedPool::PutBatch(Batch batch) {
   sync::HybridGuard guard(&latch_, sync::GuardMode::EXCLUSIVE);
   batches_.push_back(batch);
 }
 
-template <class Node, size_t NODES_PER_CHUNK>
-auto NodePool<Node, NODES_PER_CHUNK>::SharedPool::AllocateChunk() -> Batch {
-  auto &chunk = chunks_.emplace_back(std::make_unique_for_overwrite<Slot[]>(NODES_PER_CHUNK));
+template <class Node, size_t NodesPerChunk>
+auto NodePool<Node, NodesPerChunk>::SharedPool::AllocateChunk() -> Batch {
+  auto &chunk = chunks_.emplace_back(std::make_unique_for_overwrite<Slot[]>(NodesPerChunk));
 
   FreeNode *first = nullptr;
-  for (size_t i = NODES_PER_CHUNK; i > 0; i--) {
+  for (size_t i = NodesPerChunk; i > 0; i--) {
     first = new (chunk[i - 1].bytes) FreeNode{first};
   }
 
-  return {first, NODES_PER_CHUNK};
+  return {first, NodesPerChunk};
 }
 
-template <class Node, size_t NODES_PER_CHUNK>
-NodePool<Node, NODES_PER_CHUNK>::LocalPool::~LocalPool() {
+template <class Node, size_t NodesPerChunk>
+NodePool<Node, NodesPerChunk>::LocalPool::~LocalPool() {
   for (auto batch : {current_batch, spare_batch}) {
     if (batch.size > 0) {
       GetSharedPool().PutBatch(batch);
@@ -151,14 +151,14 @@ NodePool<Node, NODES_PER_CHUNK>::LocalPool::~LocalPool() {
   }
 }
 
-template <class Node, size_t NODES_PER_CHUNK>
-auto NodePool<Node, NODES_PER_CHUNK>::GetSharedPool() -> SharedPool & {
+template <class Node, size_t NodesPerChunk>
+auto NodePool<Node, NodesPerChunk>::GetSharedPool() -> SharedPool & {
   static auto *shared_pool = new SharedPool();
   return *shared_pool;
 }
 
-template <class Node, size_t NODES_PER_CHUNK>
-auto NodePool<Node, NODES_PER_CHUNK>::GetLocalPool() -> LocalPool & {
+template <class Node, size_t NodesPerChunk>
+auto NodePool<Node, NodesPerChunk>::GetLocalPool() -> LocalPool & {
   static thread_local LocalPool local_pool;
   return local_pool;
 }

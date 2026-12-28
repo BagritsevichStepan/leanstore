@@ -128,7 +128,7 @@ void PageLockState::Evict(SpillFn &&spill) {
     state_ = State::EVICTED;
   }
 
-  table_ = PageLockTable();
+  table_.Clear();
 }
 
 template <typename RestoreFn>
