@@ -25,11 +25,12 @@ class NoWaitHierarchicalLock {
   auto HasForeignCoarseLock(timestamp_t txn_ts, bool own_shared) const -> bool;
   auto HasForeignIntentionExclusiveLock(timestamp_t txn_ts, wid_t worker_id) const -> bool;
 
-  auto GetWaiters() const -> std::vector<wid_t>;
-
+  /* Leaf split */
+  void AddIntentionsOfKeyLock(const NoWaitLockState &key_lock);
+  /* Leaf merge */
   auto MergeInto(NoWaitHierarchicalLock &right) -> std::vector<wid_t>;
 
-  void AddIntentionsOfKeyLock(const NoWaitLockState &key_lock);
+  auto GetWaiters() const -> std::vector<wid_t>;
 
  private:
   void AddIntentionExclusive(u64 worker_id);
@@ -59,8 +60,11 @@ inline auto NoWaitHierarchicalLock::HasForeignIntentionExclusiveLock([[maybe_unu
   return HasForeignIntentionExclusive(worker_id);
 }
 
-inline auto NoWaitHierarchicalLock::GetWaiters() const -> std::vector<wid_t> {
-  return {};
+inline void NoWaitHierarchicalLock::AddIntentionsOfKeyLock(const NoWaitLockState &key_lock) {
+  const auto exclusive_owner = key_lock.GetExclusiveOwnerIfAny();
+  if (exclusive_owner.has_value()) {
+    AddIntentionExclusive(exclusive_owner.value());
+  }
 }
 
 inline auto NoWaitHierarchicalLock::MergeInto(NoWaitHierarchicalLock &right) -> std::vector<wid_t> {
@@ -77,11 +81,8 @@ inline auto NoWaitHierarchicalLock::MergeInto(NoWaitHierarchicalLock &right) -> 
   return {};
 }
 
-inline void NoWaitHierarchicalLock::AddIntentionsOfKeyLock(const NoWaitLockState &key_lock) {
-  const auto exclusive_owner = key_lock.GetExclusiveOwnerIfAny();
-  if (exclusive_owner.has_value()) {
-    AddIntentionExclusive(exclusive_owner.value());
-  }
+inline auto NoWaitHierarchicalLock::GetWaiters() const -> std::vector<wid_t> {
+  return {};
 }
 
 inline void NoWaitHierarchicalLock::AddIntentionExclusive(u64 worker_id) {

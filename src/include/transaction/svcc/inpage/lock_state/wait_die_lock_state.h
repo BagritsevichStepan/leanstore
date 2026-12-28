@@ -1,8 +1,11 @@
 #pragma once
 
-#include "transaction/svcc/inpage/detail/timestamp_sorted_list.h"
+#include "common/constants.h"
+#include "transaction/svcc/inpage/detail/node_pool.h"
+#include "transaction/svcc/inpage/detail/timestamp_linked_list.h"
 #include "transaction/svcc/inpage/lock_policy.h"
 
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -20,12 +23,33 @@ enum class LockMode : u8 {
 
 struct OwnerNode {
   timestamp_t ts{0};
+  OwnerNode *next{nullptr};
 };
+
+using OwnerNodePool = detail::NodePool<OwnerNode, 256>;
 
 struct WaiterNode {
   timestamp_t ts{0};
   wid_t worker_id{0};
   LockMode mode{LockMode::NONE};
+  WaiterNode *next{nullptr};
+};
+
+using WaiterNodePool = detail::NodePool<WaiterNode, 32>;
+
+class OldestInlineOwner {
+ public:
+  OldestInlineOwner() = default;
+  OldestInlineOwner(timestamp_t ts, bool exclusive);
+
+  auto IsEmpty() const -> bool;
+  auto IsExclusive() const -> bool;
+  auto GetTimestamp() const -> timestamp_t;
+
+  void MakeExclusive();
+
+ private:
+  timestamp_t word_{0};
 };
 
 /**
@@ -33,6 +57,11 @@ struct WaiterNode {
  */
 class WaitDieLockState {
  public:
+  struct Overflow {
+    detail::TimestampLinkedList<OwnerNode, OwnerNodePool> other_owners;
+    detail::TimestampLinkedList<WaiterNode, WaiterNodePool> waiters;
+  };
+
   /* holds_shared: an upgrade of the caller's own shared lock to an exclusive one */
   auto TryAcquire(const LockPolicyParams &params, bool holds_shared) -> LockAcquisitionStatus;
   auto Release(timestamp_t txn_ts, bool exclusive) -> std::vector<wid_t>;
@@ -44,30 +73,55 @@ class WaitDieLockState {
  private:
   friend class WaitDieHierarchicalLock;
 
-  auto TakeOwnership(timestamp_t txn_ts, LockMode mode) -> void;
-  auto GetOldestOwnerTimestamp() const -> timestamp_t;
-  auto UpgradeToExclusive(const LockPolicyParams &params) -> LockAcquisitionStatus;
-  auto PromoteWaiters() -> std::vector<wid_t>;
+  auto HasConflictingOwner(timestamp_t txn_ts, LockMode wanted_lock_mode) const -> bool;
+  auto IsSingleOwner(timestamp_t txn_ts) const -> bool;
 
-  LockMode owners_mode_{LockMode::NONE};
-  detail::TimestampSortedList<OwnerNode> owners_;
-  detail::TimestampSortedList<WaiterNode> waiters_;
+  void GrantLock(timestamp_t txn_ts, LockMode mode);
+  void RemoveOwner(timestamp_t txn_ts);
+  auto ReleaseWithOverflow(timestamp_t txn_ts) -> std::vector<wid_t>;
+
+  auto GetOrCreateOverflow() -> Overflow &;
+
+  OldestInlineOwner oldest_owner_;
+  std::unique_ptr<Overflow> overflow_;
 };
 
 // Implementation
-inline auto WaitDieLockState::Release(timestamp_t txn_ts, [[maybe_unused]] bool exclusive) -> std::vector<wid_t> {
-  owners_.Remove(txn_ts);
+inline OldestInlineOwner::OldestInlineOwner(timestamp_t ts, bool exclusive) : word_(exclusive ? (ts | MSB) : ts) {}
 
-  if (owners_.IsEmpty()) {
-    owners_mode_ = LockMode::NONE;
+inline auto OldestInlineOwner::IsEmpty() const -> bool {
+  return word_ == 0;
+}
+
+inline auto OldestInlineOwner::IsExclusive() const -> bool {
+  return (word_ & MSB) != 0;
+}
+
+inline auto OldestInlineOwner::GetTimestamp() const -> timestamp_t {
+  return word_ & MSB_MASK;
+}
+
+inline void OldestInlineOwner::MakeExclusive() {
+  word_ |= MSB;
+}
+
+inline auto WaitDieLockState::Release(timestamp_t txn_ts, [[maybe_unused]] bool exclusive) -> std::vector<wid_t> {
+  if (overflow_ != nullptr) {
+    return ReleaseWithOverflow(txn_ts);
   }
 
-  return PromoteWaiters();
+  Ensure(txn_ts == oldest_owner_.GetTimestamp());
+  oldest_owner_ = OldestInlineOwner();
+  return {};
 }
 
 inline auto WaitDieLockState::IsFree() const -> bool {
-  Ensure(owners_mode_ != LockMode::NONE || (owners_.IsEmpty() && waiters_.IsEmpty()));
-  return owners_mode_ == LockMode::NONE;
+  Ensure(!oldest_owner_.IsEmpty() || overflow_ == nullptr);
+  return oldest_owner_.IsEmpty();
+}
+
+inline auto WaitDieLockState::IsSingleOwner(timestamp_t txn_ts) const -> bool {
+  return txn_ts == oldest_owner_.GetTimestamp() && (overflow_ == nullptr || overflow_->other_owners.IsEmpty());
 }
 
 }  // namespace leanstore::transaction::svcc::inpage

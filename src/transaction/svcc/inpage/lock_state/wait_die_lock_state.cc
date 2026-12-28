@@ -1,7 +1,9 @@
 #include "transaction/svcc/inpage/lock_state/wait_die_lock_state.h"
 #include "common/exceptions.h"
 
+#include <algorithm>
 #include <cstring>
+#include <memory>
 #include <type_traits>
 #include <utility>
 
@@ -13,7 +15,7 @@ constexpr size_t COUNT_BYTES = sizeof(u16);
 constexpr size_t OWNER_BYTES = sizeof(timestamp_t);
 constexpr size_t WAITER_BYTES = sizeof(timestamp_t) + sizeof(wid_t) + sizeof(LockMode);
 
-/* Appends the fields one after the other, without the padding of their struct */
+/* Appends the fields one after the other */
 struct ByteWriter {
  public:
   explicit ByteWriter(size_t reservation_size) {
@@ -28,28 +30,32 @@ struct ByteWriter {
     std::memcpy(payload.data() + offset, &value, sizeof(T));
   }
 
-  void WriteNode(const OwnerNode &node) {
-    Write(node.ts);
+  void Write(const OwnerNode &owner) {
+    Write(owner.ts);
   }
 
-  void WriteNode(const WaiterNode &node) {
-    Write(node.ts);
-    Write(node.worker_id);
-    Write(node.mode);
+  void Write(const WaiterNode &waiter) {
+    Write(waiter.ts);
+    Write(waiter.worker_id);
+    Write(waiter.mode);
   }
 
-  template <typename Node>
-  void WriteList(const detail::TimestampSortedList<Node> &list) {
-    Write(static_cast<u16>(list.Size()));
-    list.ForEach([&](const Node &node) {
-      WriteNode(node);
-    });
+  template <class Node, class NodeAllocator>
+  void WriteList(const detail::TimestampLinkedList<Node, NodeAllocator> &list) {
+    list.ForEach([&](const Node &node) { Write(node); });
+  }
+
+  void WriteOverflow(const WaitDieLockState::Overflow *overflow) {
+    if (overflow != nullptr) {
+      WriteList(overflow->other_owners);
+      WriteList(overflow->waiters);
+    }
   }
 
   std::vector<u8> payload;
 };
 
-/* Reads back what a ByteWriter wrote, consuming the bytes of every field it returns */
+/* Reads back what a ByteWriter wrote */
 class ByteReader {
  public:
   explicit ByteReader(std::span<const u8> payload) : payload_(payload) {}
@@ -66,28 +72,30 @@ class ByteReader {
     return value;
   }
 
-  void ReadNode(OwnerNode &node) {
-    node.ts = Read<timestamp_t>();
+  void Read(OwnerNode &owner) {
+    owner.ts = Read<timestamp_t>();
   }
 
-  void ReadNode(WaiterNode &node) {
-    node.ts = Read<timestamp_t>();
-    node.worker_id = Read<wid_t>();
-    node.mode = Read<LockMode>();
+  void Read(WaiterNode &waiter) {
+    waiter.ts = Read<timestamp_t>();
+    waiter.worker_id = Read<wid_t>();
+    waiter.mode = Read<LockMode>();
   }
 
-  template <typename Node>
-  auto ReadList() -> detail::TimestampSortedList<Node> {
-    const auto count = Read<u16>();
-
-    detail::TimestampSortedList<Node> list;
-    for (u16 i = 0; i < count; i++) {
+  template <class Node, class NodeAllocator>
+  auto ReadList(u16 node_count) -> detail::TimestampLinkedList<Node, NodeAllocator> {
+    return detail::TimestampLinkedList<Node, NodeAllocator>(node_count, [&] {
       Node node;
-      ReadNode(node);
-      list.Insert(std::move(node));
-    }
+      Read(node);
+      return node;
+    });
+  }
 
-    return list;
+  auto ReadOverflow(u16 owner_count, u16 waiter_count) -> std::unique_ptr<WaitDieLockState::Overflow> {
+    auto overflow = std::make_unique<WaitDieLockState::Overflow>();
+    overflow->other_owners = ReadList<OwnerNode, OwnerNodePool>(owner_count);
+    overflow->waiters = ReadList<WaiterNode, WaiterNodePool>(waiter_count);
+    return overflow;
   }
 
  private:
@@ -101,96 +109,43 @@ auto WaitDieLockState::TryAcquire(const LockPolicyParams &params, bool holds_sha
   const auto lock_mode =
     params.exclusive ? (holds_shared ? LockMode::UPGRADE : LockMode::EXCLUSIVE) : LockMode::SHARED;
 
-  if (IsFree()) {
-    Ensure(lock_mode != LockMode::UPGRADE);
-    TakeOwnership(txn_ts, lock_mode);
-    return LockAcquisitionStatus::ACQUIRED;
-  }
+  const bool is_upgrade = lock_mode == LockMode::UPGRADE;
+  const bool has_waiters = overflow_ != nullptr && !overflow_->waiters.IsEmpty();
 
-  if (lock_mode == LockMode::UPGRADE) {
-    return UpgradeToExclusive(params);
-  }
-  
-  if (owners_.Contains(txn_ts)) {
-    return LockAcquisitionStatus::ACQUIRED;
-  }
-  
-  if (lock_mode == LockMode::SHARED && owners_mode_ == LockMode::SHARED && waiters_.IsEmpty()) {
-    owners_.Insert(OwnerNode{txn_ts});
-    return LockAcquisitionStatus::ACQUIRED;
-  }
+  if (HasConflictingOwner(txn_ts, lock_mode) || (!is_upgrade && has_waiters)) {
+    Ensure(!oldest_owner_.IsEmpty());
+    const auto oldest_ts = oldest_owner_.GetTimestamp();
+    if (txn_ts > oldest_ts) {
+      return LockAcquisitionStatus::ABORT;
+    }
 
-  if (txn_ts < GetOldestOwnerTimestamp()) {
-    Ensure(!waiters_.Contains(txn_ts));
-    waiters_.Insert(WaiterNode{txn_ts, params.worker_id, lock_mode});
+    Ensure(is_upgrade || txn_ts != oldest_ts);
+    GetOrCreateOverflow().waiters.Insert(txn_ts, params.worker_id, lock_mode);
     return LockAcquisitionStatus::MUST_WAIT;
   }
 
-  return LockAcquisitionStatus::ABORT;
-}
-
-auto WaitDieLockState::TakeOwnership(timestamp_t txn_ts, LockMode mode) -> void {
-  Ensure(mode != LockMode::UPGRADE);
-  owners_mode_ = mode;
-  owners_.Insert(OwnerNode{txn_ts});
-}
-
-auto WaitDieLockState::GetOldestOwnerTimestamp() const -> timestamp_t {
-  return owners_.Front().ts;
-}
-
-auto WaitDieLockState::UpgradeToExclusive(const LockPolicyParams &params) -> LockAcquisitionStatus {
-  const auto txn_ts = params.txn_ts;
-
-  if (txn_ts != owners_.Front().ts) {
-    return LockAcquisitionStatus::ABORT;
-  }
-
-  if (owners_.Size() == 1) {
-    owners_mode_ = LockMode::EXCLUSIVE;
-    return LockAcquisitionStatus::ACQUIRED;
-  }
-
-  waiters_.Insert(WaiterNode{txn_ts, params.worker_id, LockMode::UPGRADE});
-  return LockAcquisitionStatus::MUST_WAIT;
-}
-
-auto WaitDieLockState::PromoteWaiters() -> std::vector<wid_t> {
-  std::vector<wid_t> workers_to_wake;
-
-  size_t waiter_count = waiters_.Size();
-  for (size_t i = 0; i < waiter_count; i++) {
-    const auto &waiter = waiters_.Back();
-
-    if (owners_mode_ == LockMode::NONE) {
-      Ensure(waiter.mode != LockMode::UPGRADE);
-      TakeOwnership(waiter.ts, waiter.mode);
-    } else if (waiter.mode == LockMode::SHARED && owners_mode_ == LockMode::SHARED) {
-      owners_.Insert(OwnerNode{waiter.ts});
-    } else if (waiter.mode == LockMode::UPGRADE && owners_mode_ == LockMode::SHARED && owners_.Size() == 1) {
-      Ensure(waiter.ts == owners_.Front().ts);
-      owners_mode_ = LockMode::EXCLUSIVE;
-    } else {
-      Ensure((waiter.mode == LockMode::SHARED && owners_mode_ == LockMode::EXCLUSIVE) ||
-             (waiter.mode == LockMode::EXCLUSIVE && owners_mode_ != LockMode::NONE) ||
-             (waiter.mode == LockMode::UPGRADE && owners_mode_ == LockMode::SHARED && owners_.Size() > 1));
-      break;
-    }
-
-    workers_to_wake.push_back(waiter.worker_id);
-    waiters_.PopBack();
-  }
-
-  return workers_to_wake;
+  GrantLock(txn_ts, lock_mode);
+  return LockAcquisitionStatus::ACQUIRED;
 }
 
 auto WaitDieLockState::ToRawBytes() const -> std::vector<u8> {
-  ByteWriter writer(sizeof(LockMode) + COUNT_BYTES + owners_.Size() * OWNER_BYTES + COUNT_BYTES +
-                    waiters_.Size() * WAITER_BYTES);
+  size_t owner_count = IsFree() ? 0 : 1;
+  size_t waiter_count = 0;
+  if (overflow_ != nullptr) {
+    owner_count += overflow_->other_owners.Size();
+    waiter_count = overflow_->waiters.Size();
+  }
 
-  writer.Write(owners_mode_);
-  writer.WriteList(owners_);
-  writer.WriteList(waiters_);
+  ByteWriter writer(2 * COUNT_BYTES + owner_count * OWNER_BYTES + waiter_count * WAITER_BYTES);
+
+  writer.Write(static_cast<u16>(owner_count));
+  writer.Write(static_cast<u16>(waiter_count));
+
+  if (owner_count > 0) {
+    writer.Write(oldest_owner_);
+  }
+
+  writer.WriteOverflow(overflow_.get());
 
   return std::move(writer.payload);
 }
@@ -198,12 +153,97 @@ auto WaitDieLockState::ToRawBytes() const -> std::vector<u8> {
 auto WaitDieLockState::FromRawBytes(std::span<const u8> payload) -> WaitDieLockState {
   ByteReader reader(payload);
 
-  WaitDieLockState state;
-  state.owners_mode_ = reader.Read<LockMode>();
-  state.owners_ = reader.ReadList<OwnerNode>();
-  state.waiters_ = reader.ReadList<WaiterNode>();
+  WaitDieLockState lock_state;
+  const auto owner_count = reader.Read<u16>();
+  const auto waiter_count = reader.Read<u16>();
 
-  return state;
+  if (owner_count > 0) {
+    lock_state.oldest_owner_ = reader.Read<OldestInlineOwner>();
+  }
+
+  if (owner_count > 1 || waiter_count > 0) {
+    lock_state.overflow_ = reader.ReadOverflow(owner_count - 1, waiter_count);
+  }
+
+  return lock_state;
+}
+
+auto WaitDieLockState::HasConflictingOwner(timestamp_t txn_ts, LockMode wanted_lock_mode) const -> bool {
+  switch (wanted_lock_mode) {
+    case LockMode::SHARED:
+      return oldest_owner_.IsExclusive();
+    case LockMode::EXCLUSIVE:
+      return !oldest_owner_.IsEmpty();
+    case LockMode::UPGRADE:
+      return !IsSingleOwner(txn_ts);
+    default:
+      UnreachableCode();
+  }
+}
+
+void WaitDieLockState::GrantLock(timestamp_t txn_ts, LockMode mode) {
+  if (mode == LockMode::UPGRADE) {
+    oldest_owner_.MakeExclusive();
+    return;
+  }
+
+  if (oldest_owner_.IsEmpty()) {
+    oldest_owner_ = OldestInlineOwner(txn_ts, mode == LockMode::EXCLUSIVE);
+    return;
+  }
+
+  const auto oldest_ts = oldest_owner_.GetTimestamp();
+  Ensure(txn_ts != oldest_ts && mode == LockMode::SHARED);
+
+  GetOrCreateOverflow().other_owners.Insert(std::max(txn_ts, oldest_ts));
+  oldest_owner_ = OldestInlineOwner(std::min(txn_ts, oldest_ts), false);
+}
+
+void WaitDieLockState::RemoveOwner(timestamp_t txn_ts) {
+  if (txn_ts != oldest_owner_.GetTimestamp()) {
+    overflow_->other_owners.Remove(txn_ts);
+    return;
+  }
+
+  if (IsSingleOwner(txn_ts)) {
+    oldest_owner_ = OldestInlineOwner();
+    return;
+  }
+
+  const auto next_oldest_ts = overflow_->other_owners.PopOldest().ts;
+  oldest_owner_ = OldestInlineOwner(next_oldest_ts, false);
+}
+
+auto WaitDieLockState::ReleaseWithOverflow(timestamp_t txn_ts) -> std::vector<wid_t> {
+  RemoveOwner(txn_ts);
+
+  std::vector<wid_t> workers_to_wake;
+  auto &waiters = overflow_->waiters;
+
+  while (!waiters.IsEmpty()) {
+    const auto &waiter = waiters.GetYoungest();
+    if (HasConflictingOwner(waiter.ts, waiter.mode)) {
+      break;
+    }
+
+    GrantLock(waiter.ts, waiter.mode);
+    workers_to_wake.push_back(waiter.worker_id);
+    waiters.PopYoungest();
+  }
+
+  if (overflow_->other_owners.IsEmpty() && waiters.IsEmpty()) {
+    overflow_.reset();
+  }
+
+  return workers_to_wake;
+}
+
+auto WaitDieLockState::GetOrCreateOverflow() -> Overflow & {
+  if (overflow_ == nullptr) {
+    overflow_ = std::make_unique<Overflow>();
+  }
+
+  return *overflow_;
 }
 
 }  // namespace leanstore::transaction::svcc::inpage
