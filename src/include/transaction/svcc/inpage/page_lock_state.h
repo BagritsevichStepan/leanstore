@@ -2,8 +2,7 @@
 
 #include "common/exceptions.h"
 #include "common/typedefs.h"
-#include "sync/hybrid_guard.h"
-#include "sync/hybrid_latch.h"
+#include "transaction/svcc/inpage/detail/spin_latch.h"
 #include "transaction/svcc/inpage/lock_granularity.h"
 #include "transaction/svcc/inpage/page_lock/hierarchical_lock.h"
 #include "transaction/svcc/inpage/page_lock/page_lock_mode.h"
@@ -51,7 +50,7 @@ class PageLockState {
 
    private:
     PageLockState &owner_;
-    sync::HybridGuard guard_;
+    detail::SpinLatchGuard guard_;
   };
 
   PageLockState() = default;
@@ -68,8 +67,7 @@ class PageLockState {
   void Restore(RestoreFn &&restore);
 
  private:
-  sync::HybridLatch latch_;
-
+  detail::SpinLatch latch_;
   State state_ = State::IN_MEMORY;
   PageLockTable table_;
   HierarchicalLock page_lock_;
@@ -77,7 +75,7 @@ class PageLockState {
 
 // Implementation
 inline PageLockState::Guard::Guard(PageLockState &owner)
-    : lock_table(owner.table_), owner_(owner), guard_(&owner.latch_, sync::GuardMode::EXCLUSIVE) {}
+    : lock_table(owner.table_), owner_(owner), guard_(owner.latch_) {}
 
 inline auto PageLockState::Guard::IsInMemory() const -> bool {
   return owner_.state_ == State::IN_MEMORY;
@@ -117,7 +115,7 @@ inline auto PageLockState::Lock() -> Guard {
 
 template <typename SpillFn>
 void PageLockState::Evict(SpillFn &&spill) {
-  sync::HybridGuard guard(&latch_, sync::GuardMode::EXCLUSIVE);
+  detail::SpinLatchGuard guard(latch_);
 
   Ensure(state_ == State::IN_MEMORY);
 
@@ -133,7 +131,7 @@ void PageLockState::Evict(SpillFn &&spill) {
 
 template <typename RestoreFn>
 void PageLockState::Restore(RestoreFn &&restore) {
-  sync::HybridGuard guard(&latch_, sync::GuardMode::EXCLUSIVE);
+  detail::SpinLatchGuard guard(latch_);
 
   Ensure(state_ == State::EVICTED || state_ == State::EVICTED_WITH_LOCKS);
 

@@ -1,8 +1,7 @@
 #pragma once
 
 #include "common/typedefs.h"
-#include "sync/hybrid_guard.h"
-#include "sync/hybrid_latch.h"
+#include "transaction/svcc/inpage/detail/spin_latch.h"
 
 #include <cstddef>
 #include <memory>
@@ -51,7 +50,7 @@ class NodePool {
    private:
     auto AllocateChunk() -> Batch;
 
-    sync::HybridLatch latch_;
+    SpinLatch latch_;
     std::vector<Batch> batches_;
     std::vector<std::unique_ptr<Slot[]>> chunks_;
   };
@@ -114,7 +113,7 @@ void NodePool<Node, NodesPerChunk>::Free(void *node) {
 
 template <class Node, size_t NodesPerChunk>
 auto NodePool<Node, NodesPerChunk>::SharedPool::TakeBatch() -> Batch {
-  sync::HybridGuard guard(&latch_, sync::GuardMode::EXCLUSIVE);
+  SpinLatchGuard guard(latch_);
   if (batches_.empty()) {
     return AllocateChunk();
   }
@@ -126,7 +125,7 @@ auto NodePool<Node, NodesPerChunk>::SharedPool::TakeBatch() -> Batch {
 
 template <class Node, size_t NodesPerChunk>
 void NodePool<Node, NodesPerChunk>::SharedPool::PutBatch(Batch batch) {
-  sync::HybridGuard guard(&latch_, sync::GuardMode::EXCLUSIVE);
+  SpinLatchGuard guard(latch_);
   batches_.push_back(batch);
 }
 
