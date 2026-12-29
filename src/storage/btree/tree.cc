@@ -114,6 +114,7 @@ auto BTree::FindLeafOptimisticWithParent(std::span<u8> key)
     node   = OptimisticGuard<BTreeNode>(buffer_, parent->FindChild(key, cmp_lambda_), parent);
   }
 
+  parent.ValidateOrRestart(false);
   return {std::move(parent), std::move(node)};
 }
 
@@ -424,7 +425,9 @@ auto BTree::UpdateLeafEntry(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<
 
   // SVCC
   auto tuple_ts = node->GetTimestamp(slot_id);
-  node.ValidateOrRestart(false);
+  if (!IsSvccInPageLock()) {
+    node.ValidateOrRestart(false);
+  }
 
   if (IsSvccLockTable() && !node.TryLock(metadata_slotid_, tuple_ts, curr_payload, key)) {
     return OpResult::ABORT_TX;
@@ -593,6 +596,8 @@ auto BTree::Remove(std::span<u8> key, bool skip_locking) -> OpResult {
         node   = OptimisticGuard<BTreeNode>(buffer_, parent->FindChild(key, node_pos, cmp_lambda_), parent);
       }
 
+      parent.ValidateOrRestart(false);
+
       // Lookup key
       bool found;
       auto slot_id = node->LowerBound(key, found, cmp_lambda_);
@@ -607,7 +612,9 @@ auto BTree::Remove(std::span<u8> key, bool skip_locking) -> OpResult {
       // Concurrency control
       auto tuple_ts = node->GetTimestamp(slot_id);
       auto payload  = node->GetPayload(slot_id);
-      node.ValidateOrRestart(false);
+      if (!IsSvccInPageLock()) {
+        node.ValidateOrRestart(false);
+      }
 
       if (IsSvccLockTable() && !node.TryLock(metadata_slotid_, tuple_ts, payload, key)) {
         return OpResult::ABORT_TX;
@@ -726,7 +733,9 @@ auto BTree::UpdateInPlace(std::span<u8> key, const ModifyPayloadFunc &func, Fixe
       /* Concurrency control */
       auto tuple_ts = node->GetTimestamp(pos);
       auto curr_payload  = node->GetPayload(pos);
-      node.ValidateOrRestart(false);
+      if (!IsSvccInPageLock()) {
+        node.ValidateOrRestart(false);
+      }
 
       if (IsSvccLockTable() && !node.TryLock(metadata_slotid_, tuple_ts, curr_payload, key)) {
         return OpResult::ABORT_TX;
@@ -779,7 +788,9 @@ auto BTree::AccessRecord(OptimisticGuard<BTreeNode> &node, u64 pos, const Access
   u8 key[full_key_length];
   std::memcpy(key, node->GetPrefix(), prefix_len);
   std::memcpy(key + prefix_len, node->GetKey(pos), key_length);
-  node.ValidateOrRestart(false);
+  if (!IsSvccInPageLock()) {
+    node.ValidateOrRestart(false);
+  }
 
   auto key_span = std::span<u8>{key, full_key_length};
 
