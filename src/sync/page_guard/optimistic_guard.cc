@@ -3,7 +3,6 @@
 #include "storage/btree/node.h"
 #include "storage/page.h"
 #include "sync/page_state.h"
-#include "transaction/svcc/inpage/manager/inpage_lock_manager.h"
 
 #include <stdexcept>
 
@@ -85,38 +84,39 @@ void OptimisticGuard<PageClass>::Init() {
 }
 
 template <class PageClass>
-void OptimisticGuard<PageClass>::ValidateOrRestart(bool auto_moved) {
+auto OptimisticGuard<PageClass>::Validate() -> bool {
   // it's possible that this guard has been moved, return
-  if (this->mode_ == GuardMode::MOVED) { return; }
+  if (this->mode_ == GuardMode::MOVED) { return true; }
   assert(this->mode_ == GuardMode::OPTIMISTIC);
-  // mark MOVED to prevent unnecessary 2nd validation
-  if (auto_moved) { this->mode_ = GuardMode::MOVED; }
 
   auto &ps             = this->buffer_->GetPageState(this->page_id_);
   auto current_version = ps.StateAndVersion().load();
   if (this->old_version_ == current_version) {
     // fast path - nothing changed
-    return;
+    return true;
   }
   // Same version, start checking
   if (PageState::Version(this->old_version_) == PageState::Version(current_version)) {
     auto state = PageState::LockState(current_version);
     // shared lock is ok
-    if (state <= PageState::MAX_SHARED) { return; }
+    if (state <= PageState::MAX_SHARED) { return true; }
     if (state == PageState::MARKED) {
       u64 unused;
       // MARKED clear successfully
-      if (ps.Unmark(current_version, unused)) { return; }
+      if (ps.Unmark(current_version, unused)) { return true; }
     }
   }
-  // The Optimistic check failed.
-  // If none throws Optimistic Exception, then we throw it here
-  if (std::uncaught_exceptions() == 0) { throw RestartException(); }
+  return false;
 }
 
 template <class PageClass>
-void OptimisticGuard<PageClass>::WaitForInPageLock(wid_t worker_id) {
-  TM::active_txn.InPageLockManager()->WaitUntilGranted(worker_id);
+void OptimisticGuard<PageClass>::ValidateOrRestart(bool auto_moved) {
+  const bool is_valid = Validate();
+  // mark MOVED to prevent unnecessary 2nd validation
+  if (auto_moved) { this->mode_ = GuardMode::MOVED; }
+  // The Optimistic check failed.
+  // If none throws Optimistic Exception, then we throw it here
+  if (!is_valid && std::uncaught_exceptions() == 0) { throw RestartException(); }
 }
 
 template class OptimisticGuard<storage::Page>;
