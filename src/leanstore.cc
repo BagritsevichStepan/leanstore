@@ -57,7 +57,7 @@ LeanStore::LeanStore()
     : buffer_pool(std::make_unique<buffer::BufferManager>(is_running)),
       log_manager(std::make_unique<recovery::LogManager>(is_running)),
       transaction_manager(
-        std::make_unique<transaction::TransactionManager>(buffer_pool.get(), log_manager.get(), is_running)),
+        std::make_unique<transaction::TransactionManager>(buffer_pool.get(), log_manager.get())),
       blob_manager(std::make_unique<storage::blob::BlobManager>(buffer_pool.get())),
       recovery(std::make_unique<recovery::RecoveryManager>(buffer_pool.get())),
       worker_pool(is_running,
@@ -256,10 +256,6 @@ void LeanStore::StartTransaction(timestamp_t txn_arrival_time, Transaction::Mode
 }
 
 auto LeanStore::CommitTransaction() -> bool {
-  if (!transaction_manager->ValidateReadSet()) {
-    AbortTransaction();
-    return false;
-  }
   transaction_manager->CommitTransaction();
   blob_manager->UnloadAllBlobs();
   return true;
@@ -276,10 +272,7 @@ auto LeanStore::ExecuteTransaction(const std::function<void()> &transaction_body
 
   while (is_running.load()) {
     StartTransaction(txn_arrival_time, Transaction::Mode::OLTP, FLAGS_txn_default_isolation_level, fixed_start_ts);
-
-    if (!transaction::IsMvcc()) {
-      fixed_start_ts = Transaction::active_txn.start_ts;
-    }
+    fixed_start_ts = Transaction::active_txn.start_ts;
 
     try {
       transaction_body();
@@ -363,7 +356,7 @@ void LeanStore::StartProfilingThread() {
       auto e_cnt = statistics::buffer::evict_cnt.exchange(0);
       auto db_sz = DBSize();
       auto rss_mb = ResidentSetMB();
-      // Pages of the database in memory, without the system pages
+      // Pages of the database in memory
       auto db_ram_mb = static_cast<float>(buffer_pool->physical_used_cnt_.load() * PAGE_SIZE) / MB;
       // Group commit stats
       auto log_sz        = 0.0F;

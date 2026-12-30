@@ -45,14 +45,13 @@ Recreate the file before every run: the benchmarks always load from scratch.
 build-bench-prod/benchmark/LeanStore_TPCC \
   --db_path=/path/on/nvme/leanstore.db --bm_virtual_gb=16 --bm_physical_gb=4 \
   --worker_count=4 --wal_enable=false \
-  --txn_default_isolation_level=ser --txn_lock_inpage=true \
+  --txn_default_isolation_level=ser \
   --tpcc_warehouse_count=4 --tpcc_exec_seconds=30
 ```
 
 | Flag | Meaning |
 |---|---|
-| `--txn_default_isolation_level=ser` | **Required.** The default `ru` takes no locks at all, every CC mode behaves the same |
-| CC mode | MVCC: `--txn_mvcc=true`; SVCC global lock table: both flags `false` (default); SVCC per-page lock tables: `--txn_lock_inpage=true` |
+| `--txn_default_isolation_level=ser` | **Required.** The default `ru` takes no locks at all |
 | `--worker_count` | worker threads, one transaction each at a time |
 | `--bm_physical_gb` / `--bm_virtual_gb` | buffer pool in RAM / address space; physical < data size forces eviction |
 | `--wal_enable` | `false` to measure CC only; `true` adds logging + group commit (`--wal_fsync`, default on, fsyncs every group commit) |

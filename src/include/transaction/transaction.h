@@ -29,10 +29,6 @@ class GroupCommitExecutor;
 namespace leanstore::transaction {
 
 class TransactionManager;
-class ILockManager;
-namespace svcc::inpage {
-class InPageLockManager;
-}
 
 enum class IsolationLevel : u8 {
   READ_UNCOMMITTED = 0,
@@ -45,7 +41,6 @@ struct SerializableTransaction;
 
 class Transaction {
  public:
-  static thread_local timestamp_t TUPLE_UNDO_TIMESTAMP;
   static thread_local Transaction active_txn;
   static constexpr size_t VECTOR_KEY_SIZE = sizeof(wid_t) + sizeof(timestamp_t);
   enum class Type : u8 { USER, SYSTEM };
@@ -77,8 +72,6 @@ class Transaction {
   auto SerializedSize() const -> u64;
   auto LogWorker() -> recovery::LogWorker &;
   auto BufferPool() -> buffer::BufferManager *;
-  auto LockManager() -> transaction::ILockManager *;
-  auto InPageLockManager() -> transaction::svcc::inpage::InPageLockManager *;
 
   // Txn context - public interfaces
   auto TxnID() -> txnid_t { return start_ts; }
@@ -87,11 +80,6 @@ class Transaction {
   auto IsRunning() -> bool;
   void MarkAsWrite();
   auto HasBLOB() -> bool;
-
-  // MVCC utilities
-  void UpdateTupleReadTS(const LockableTuple *key, timestamp_t tuple_ts);
-  auto LookupVersionChain(const LockableTuple *key, const AccessPayloadFunc &read_cb, timestamp_t &out_tuple_ts)
-    -> bool;
 
   // GSN Vector utility
   auto SerializeGSNVector(u8 *buffer) const -> u64;

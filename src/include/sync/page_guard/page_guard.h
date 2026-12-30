@@ -5,7 +5,6 @@
 #include "storage/btree/wal.h"
 #include "sync/hybrid_guard.h"
 #include "sync/page_state.h"
-#include "transaction/svcc/inpage/lock_granularity.h"
 #include "transaction/transaction_manager.h"
 
 #include <functional>
@@ -46,20 +45,6 @@ class PageGuard {
   virtual auto Validate() -> bool;
   /* Throws RestartException if the page may have changed since the guard was taken, never waits */
   virtual void ValidateOrRestart(bool auto_moved = true);
-
-  // Transaction utilities
-  auto OwnTuple(leng_t tree_id, std::span<u8> key) -> bool;
-  auto TryLockShared(leng_t tree_id, std::span<u8> key) -> bool;
-  auto TryLock(leng_t tree_id, timestamp_t tuple_ts, std::span<u8> undo_payload, std::span<u8> key) -> bool;
-
-  auto TryLockRead(leng_t tree_id, std::span<u8> key, leng_t pos, bool found) -> bool;
-  auto TryLockInsert(leng_t tree_id, std::span<u8> key, leng_t pos) -> bool;
-  auto TryLockUpdate(leng_t tree_id, std::span<u8> undo_payload, std::span<u8> key) -> bool;
-  auto TryLockDelete(leng_t tree_id, std::span<u8> undo_payload, std::span<u8> key, leng_t pos) -> bool;
-
-  auto TryLockScanLeaf(leng_t tree_id) -> bool;
-  auto TryLockScanRecord(leng_t tree_id, std::span<u8> key) -> bool;
-  auto TryLockScanStop(leng_t tree_id, leng_t pos) -> bool;
 
   // Logging utilities
   void DetectGSNDependency();
@@ -113,14 +98,6 @@ class PageGuard {
   void SubmitActiveWalEntry();
 
  protected:
-  /* SVCC in-page locking */
-  using InPageLockRequest = std::pair<const transaction::LockableTuple *, transaction::svcc::inpage::LockScope>;
-  /* Acquires the asked components of every request */
-  auto LockInPage(std::span<const InPageLockRequest> requests, std::span<u8> undo_payload, bool exclusive) -> bool;
-  /* Acquires the range component of the lock of the key that owns the gap at pos */
-  auto LockGapOwnerInPage(leng_t tree_id, leng_t pos, const transaction::LockableTuple *exact_key,
-                          std::span<u8> undo_payload, bool exclusive) -> bool;
-
   buffer::BufferManager *buffer_;  // Buffer Manager
   pageid_t page_id_;               // The ID of the Page
   GuardMode mode_;                 // GuardMode of this Page Guard

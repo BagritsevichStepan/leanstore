@@ -3,7 +3,6 @@
 #include "buffer/alias_area.h"
 #include "buffer/buffer_frame.h"
 #include "buffer/resident_set.h"
-#include "buffer/system_page_pool.h"
 #include "common/typedefs.h"
 #include "storage/aio.h"
 #include "storage/extent/large_page.h"
@@ -25,12 +24,7 @@ class LeanStore;
 
 namespace transaction {
 class Transaction;
-
-namespace svcc::inpage {
-class EvictedLockStore;
-} // namespace svcc::inpage
-
-} // namespace transaction
+}  // namespace transaction
 
 namespace storage::blob {
 class BlobManager;
@@ -68,15 +62,11 @@ class BufferManager {
   auto PageIsDirty(pageid_t page_id) -> bool;
   void MarkModified(pageid_t page_id);
   auto BufferFramePage(pageid_t page_id) -> buffer::BufferFrame &;
-  auto EvictedLocks() -> transaction::svcc::inpage::EvictedLockStore &;
-  /* Give the page a lock state, called for every leaf when it is created */
-  void InitLockState(pageid_t page_id);
-  auto IsSystemPage(pageid_t page_id) -> bool;
   void ChunkOperation(pageid_t start_pid, u64 no_bytes, const std::function<void(u64, std::span<u8>)> &func);
 
   // Main page life-cycle
   void EnsureFreePages();
-  auto AllocPage(bool system = false) -> storage::Page *;
+  auto AllocPage() -> storage::Page *;
   void HandlePageFault(pageid_t page_id);
   void ReadPage(pageid_t page_id);
   void Evict();
@@ -99,7 +89,6 @@ class BufferManager {
   static constexpr u8 NO_BLOCKS_PER_LOCK = sizeof(u64) * CHAR_BIT;
   static constexpr u64 URING_NO_ENTRIES  = 64;
 
-  friend class SystemPagePool;
   friend class leanstore::transaction::Transaction;
   friend class leanstore::storage::blob::BlobManager;
   friend struct leanstore::storage::blob::AliasingGuard;
@@ -155,15 +144,7 @@ class BufferManager {
   u64 extent_virtual_size_; /* Total size of the extent buffer manager, similar to virtual_size_ */
   u64 extent_virtual_cnt_;  /* Total page cnt of the extent buffer manager, similar to virtual_cnt_ */
 
-  u64 system_virtual_cnt_;  /* Total page cnt of the system pages, 0 in the other modes */
-
-  u64 total_virtual_cnt_;  /* Page cnt of the main, the system and the extent pages */
-
-  /* The system pages, the last pids of the buffer pool */
-  std::unique_ptr<SystemPagePool> system_pool_;
-
-  /* SVCC in-page locking: the locks of evicted pages */
-  std::unique_ptr<transaction::svcc::inpage::EvictedLockStore> evicted_locks_;
+  u64 total_virtual_cnt_;  /* Page cnt of the main and the extent pages */
 };
 
 }  // namespace leanstore::buffer

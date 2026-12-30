@@ -10,8 +10,6 @@
 #include "recovery/log_manager.h"
 #include "storage/aio.h"
 #include "storage/blob/blob_state.h"
-#include "transaction/cc_mode.h"
-#include "transaction/svcc/inpage/evicted_lock_store.h"
 
 #include "cpptrace/cpptrace.hpp"
 #include "fmt/ranges.h"
@@ -75,8 +73,7 @@ BufferManager::BufferManager(std::atomic<bool> &keep_running)
       free_storage_(std::make_unique<storage::FreeStorageManager>()),
       extent_virtual_size_((FLAGS_blob_buffer_pool_gb == 0) ? virtual_size_ : FLAGS_blob_buffer_pool_gb * GB),
       extent_virtual_cnt_(extent_virtual_size_ / PAGE_SIZE),
-      system_virtual_cnt_(SystemPagePool::VirtualCount()),
-      total_virtual_cnt_(virtual_cnt_ + system_virtual_cnt_ + extent_virtual_cnt_) {
+      total_virtual_cnt_(virtual_cnt_ + extent_virtual_cnt_) {
   Construction();
 }
 
@@ -94,16 +91,11 @@ BufferManager::BufferManager(u64 virtual_page_count, u64 physical_page_count, u6
       free_storage_(std::make_unique<storage::FreeStorageManager>()),
       extent_virtual_size_((FLAGS_blob_buffer_pool_gb == 0) ? virtual_size_ : FLAGS_blob_buffer_pool_gb * GB),
       extent_virtual_cnt_(extent_virtual_size_ / PAGE_SIZE),
-      system_virtual_cnt_(SystemPagePool::VirtualCount()),
-      total_virtual_cnt_(virtual_cnt_ + system_virtual_cnt_ + extent_virtual_cnt_) {
+      total_virtual_cnt_(virtual_cnt_ + extent_virtual_cnt_) {
   Construction();
 }
 
 BufferManager::~BufferManager() {
-  for (pageid_t pid = 0; pid < alloc_cnt_.load(); pid++) {
-    frame_[pid].lock_state.reset();
-  }
-
   close(blockfd_);
 }
 
@@ -112,9 +104,8 @@ BufferManager::~BufferManager() {
  *
  * The virtual memory area comprises of three main components
  *
- * - Main buffer manager (virtual_size_ + system pages + PAGE_SIZE):
+ * - Main buffer manager (virtual_size_ + PAGE_SIZE):
  *  + bm:   the buffer pool manager (vmcache)
- *  + sys:  the system pages (SVCC in-page locking only), pids [virtual_cnt_, virtual_cnt_ + system_virtual_cnt_)
  *  + exp:  extra page, to prevent segfaults during optimistic reads
  *
  * - Extent buffer manager for extent accesses/alloc
@@ -129,9 +120,9 @@ BufferManager::~BufferManager() {
  *  + shalar: shared-area for aliasing, same size with the main buffer pool
  *
  * The virtual memory area, therefore, looks like the following figure:
- *  |--------------------|-----|-----|-----------|----|----|----|----|--------|
- *  | bm (virtual_size_) | sys | exp | extent-bm | wl | wl |....| wl | shalar |
- *  |--------------------|-----|-----|-----------|----|----|----|----|--------|
+ *  |--------------------|-----|-----------|----|----|----|----|--------|
+ *  | bm (virtual_size_) | exp | extent-bm | wl | wl |....| wl | shalar |
+ *  |--------------------|-----|-----------|----|----|----|----|--------|
  *
  * Note that ptrs belong to `wl` and `shalar` are considered INVALID by all components except BlobManager
  * All of the addresses should be PAGE_SIZE aligned
@@ -156,16 +147,10 @@ void BufferManager::Construction() {
 
   // Setup page run-time
   page_state_ = static_cast<sync::PageState *>(AllocHuge(total_virtual_cnt_ * sizeof(sync::PageState)));
-  frame_ = static_cast<BufferFrame *>(AllocHuge((virtual_cnt_ + system_virtual_cnt_ + 1) * sizeof(BufferFrame)));
+  frame_ = static_cast<BufferFrame *>(AllocHuge((virtual_cnt_ + 1) * sizeof(BufferFrame)));
   ext_frame_ = static_cast<ExtentFrame *>(AllocHuge(total_virtual_cnt_ * sizeof(ExtentFrame)));
   area_ = std::make_unique<AliasingArea>(alias_size_, virtual_size_, &mem_[total_virtual_cnt_ + 1]);
   Ensure(page_state_ != MAP_FAILED && frame_ != MAP_FAILED);
-
-  // SVCC in-page locking: the system pages follow the database pages, with their own memory budget
-  if (system_virtual_cnt_ > 0) {
-    system_pool_ = std::make_unique<SystemPagePool>(*this, virtual_cnt_, system_virtual_cnt_);
-    evicted_locks_ = std::make_unique<transaction::svcc::inpage::EvictedLockStore>(this);
-  }
 
   // Statistics and summary
   physical_used_cnt_ = 0;
@@ -233,7 +218,7 @@ auto BufferManager::IsValidPtr(void *page) -> bool {
 
 auto BufferManager::ToPID(void *page) -> pageid_t { return reinterpret_cast<storage::Page *>(page) - mem_; }
 
-auto BufferManager::IsExtent(pageid_t page_id) -> bool { return page_id >= virtual_cnt_ + system_virtual_cnt_ + 1; }
+auto BufferManager::IsExtent(pageid_t page_id) -> bool { return page_id >= virtual_cnt_ + 1; }
 
 auto BufferManager::PageIsDirty(pageid_t page_id) -> bool {
   return frame_[page_id].last_written_gsn < ToPtr(page_id)->p_gsn;
@@ -244,7 +229,7 @@ auto BufferManager::PageIsDirty(pageid_t page_id) -> bool {
  * Without WAL, p_gsn never advances (it stays >= 1 since the allocation): reset last_written_gsn instead
  */
 void BufferManager::MarkModified(pageid_t page_id) {
-  if ((FLAGS_wal_enable && !IsSystemPage(page_id)) || IsExtent(page_id)) {
+  if (FLAGS_wal_enable || IsExtent(page_id)) {
     return;
   }
 
@@ -254,23 +239,6 @@ void BufferManager::MarkModified(pageid_t page_id) {
 }
 
 auto BufferManager::BufferFramePage(pageid_t page_id) -> buffer::BufferFrame & { return frame_[page_id]; }
-
-auto BufferManager::EvictedLocks() -> transaction::svcc::inpage::EvictedLockStore & {
-  return *evicted_locks_;
-}
-
-auto BufferManager::IsSystemPage(pageid_t page_id) -> bool {
-  return system_pool_ != nullptr && system_pool_->Contains(page_id);
-}
-
-void BufferManager::InitLockState(pageid_t page_id) {
-  if (!transaction::IsSvccInPageLock() || IsSystemPage(page_id)) {
-    return;
-  }
-
-  Ensure(!IsExtent(page_id));
-  frame_[page_id].lock_state = std::make_unique<transaction::svcc::inpage::PageLockState>();
-}
 
 /**
  * @brief Chunk operation to simulate overheads of normal Buffer Manager
@@ -303,12 +271,7 @@ void BufferManager::EnsureFreePages() {
  * @brief Allocate a single page
  * Always allocate the page at the end of database for simplicity
  */
-auto BufferManager::AllocPage(bool system) -> storage::Page * {
-  if (system) {
-    Ensure(system_pool_ != nullptr);
-    return ToPtr(system_pool_->AllocPage());
-  }
-
+auto BufferManager::AllocPage() -> storage::Page * {
   pageid_t pid = alloc_cnt_.fetch_add(1, std::memory_order_relaxed);
   ValidatePID(pid);
 
@@ -330,24 +293,10 @@ auto BufferManager::AllocPage(bool system) -> storage::Page * {
  */
 void BufferManager::HandlePageFault(pageid_t page_id) {
   assert(GetPageState(page_id).LockState() == sync::PageStateMode::EXCLUSIVE);
-
-  if (IsSystemPage(page_id)) {
-    system_pool_->HandlePageFault(page_id);
-    return;
-  }
-
   physical_used_cnt_++;
   EnsureFreePages();
   ReadPage(page_id);
   resident_set_.Insert(page_id);
-
-  // SVCC in-page locking: bring back the locks spilled when the page was evicted
-  auto lock_state = IsExtent(page_id) ? nullptr : frame_[page_id].lock_state.get();
-  if (lock_state != nullptr) {
-    lock_state->Restore([&](transaction::svcc::inpage::PageLockTable &table) {
-      evicted_locks_->Restore(page_id, table);
-    });
-  }
 }
 
 void BufferManager::ReadPage(pageid_t page_id) {
@@ -359,10 +308,6 @@ void BufferManager::ReadPage(pageid_t page_id) {
 void BufferManager::EvictAllPages() {
   while (physical_used_cnt_ > 0) {
     Evict();
-  }
-
-  if (system_pool_ != nullptr) {
-    system_pool_->EvictAll();
   }
 }
 
@@ -485,15 +430,6 @@ void BufferManager::Evict() {
     if (!ret) {
       throw leanstore::ex::GenericException(fmt::format("Evict page {} but it not reside in Buffer Pool", pid));
     }
-
-    // SVCC in-page locking: spill the locks of the page before it is unlocked, i.e. before it can be loaded again
-    auto lock_state = IsExtent(pid) ? nullptr : frame_[pid].lock_state.get();
-    if (lock_state != nullptr) {
-      lock_state->Evict([&](transaction::svcc::inpage::PageLockTable &table) {
-        evicted_locks_->Spill(pid, table);
-      });
-    }
-
     GetPageState(pid).UnlockExclusiveAndEvict();
   }
 
@@ -515,8 +451,7 @@ auto BufferManager::AllocExtent(extidx_t tier) -> pageid_t {
 
   auto tries = 0UL;
   for (;; tries++) {
-    start_pid =
-      RandomGenerator::GetRandU64(virtual_cnt_ + system_virtual_cnt_ + 1, total_virtual_cnt_ + 1 - required_page_cnt);
+    start_pid = RandomGenerator::GetRandU64(virtual_cnt_ + 1, total_virtual_cnt_ + 1 - required_page_cnt);
     auto success = free_storage_->TryLockRange(start_pid, required_page_cnt);
     if (success) { break; }
   }

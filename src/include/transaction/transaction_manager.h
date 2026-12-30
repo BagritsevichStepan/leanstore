@@ -3,13 +3,9 @@
 #include "buffer/buffer_manager.h"
 #include "leanstore/kv_interface.h"
 #include "recovery/log_manager.h"
-#include "transaction/lock_manager_interface.h"
-#include "transaction/mvcc/version_manager.h"
-#include "transaction/svcc/inpage/manager/inpage_lock_manager.h"
 #include "transaction/transaction.h"
 
 #include <atomic>
-#include <thread>
 #include <vector>
 
 namespace leanstore::transaction {
@@ -19,9 +15,7 @@ class TransactionManager {
   static thread_local timestamp_t previous_completed_time;
   inline static std::atomic<timestamp_t> global_clock = 1;  // Valid timestamp always >= 1
 
-  TransactionManager(buffer::BufferManager *buffer_manager, recovery::LogManager *log_manager,
-                     std::atomic<bool> &is_running);
-  ~TransactionManager();
+  TransactionManager(buffer::BufferManager *buffer_manager, recovery::LogManager *log_manager);
 
   static auto ParseIsolationLevel(const std::string &str) -> IsolationLevel;
 
@@ -30,7 +24,6 @@ class TransactionManager {
                         Transaction::Mode next_tx_mode         = Transaction::Mode::OLTP,
                         timestamp_t fixed_start_ts = 0);
   void CommitTransaction();
-  auto ValidateReadSet() -> bool;
   void AbortTransaction();
 
   template <class T>
@@ -41,15 +34,9 @@ class TransactionManager {
   friend class Transaction;
   void QueueTransaction(Transaction &txn);
   
-  auto EmptyLockManagerLocalSet() -> bool;
 
   buffer::BufferManager *buffer_;
   recovery::LogManager *log_manager_;
-  // Exactly one of the two is set: lock_manager_ for MVCC / SVCC, inpage_lock_manager_ for SVCC in-page locking
-  std::unique_ptr<ILockManager> lock_manager_;
-  std::unique_ptr<svcc::inpage::InPageLockManager> inpage_lock_manager_;
-  std::unique_ptr<mvcc::VersionManager> version_manager_ = nullptr;
-  std::thread background_version_gc_;
 };
 
 }  // namespace leanstore::transaction

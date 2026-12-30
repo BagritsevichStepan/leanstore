@@ -7,18 +7,8 @@
 #include "leanstore/statistics.h"
 #include "recovery/log_entry.h"
 #include "storage/btree/tree.h"
-#include "transaction/mvcc/lock_manager.h"
-#include "transaction/svcc/inpage/lock_granularity.h"
-#include "transaction/svcc/inpage/lock_policy.h"
-#include "transaction/svcc/inpage/manager/hierarchical_lock_manager.h"
-#include "transaction/svcc/inpage/manager/inpage_lock_manager.h"
-#include "transaction/svcc/inpage/manager/next_key_lock_manager.h"
-#include "transaction/svcc/lock_manager.h"
 
 #include "share_headers/time.h"
-
-#include <chrono>
-#include <thread>
 
 using LogManager = leanstore::recovery::LogManager;
 using LogEntry   = leanstore::recovery::LogEntry;
@@ -26,70 +16,10 @@ using DataEntry  = leanstore::recovery::DataEntry;
 
 namespace leanstore::transaction {
 
-namespace {
-
-/* SVCC in-page locking: the lock lives in the leaf covering the key (or in the EvictedLockStore) */
-auto ReleaseInPageLock(const LockableTuple *tuple, pageid_t leaf_hint,
-                       svcc::inpage::LockReleaseParams params) -> std::vector<wid_t> {
-  auto index = reinterpret_cast<storage::BTree *>(catalog[tuple->tree_id]);
-  return index->ReleaseInPageLock({tuple->key, tuple->key_len}, leaf_hint, params);
-}
-
-/* Undo a write: re-install the previous payload, or remove the key if it did not exist */
-void UndoWrite(const LockableTuple *tuple, std::span<const u8> payload) {
-  auto index = reinterpret_cast<storage::BTree *>(catalog[tuple->tree_id]);
-  const std::span<u8> key{const_cast<u8 *>(tuple->key), tuple->key_len};
-
-  if (payload.empty()) {
-    [[maybe_unused]] const auto result = index->Remove(key, true);
-    Ensure(result == OpResult::OK || (FLAGS_txn_lock_inpage && result == OpResult::NOT_FOUND));
-    return;
-  }
-
-  [[maybe_unused]] const auto result = index->Upsert(key, payload, true);
-  Ensure(result == OpResult::OK);
-}
-
-} // namespace
-
 thread_local timestamp_t TransactionManager::previous_completed_time = 0;
 
-TransactionManager::TransactionManager(buffer::BufferManager *buffer_manager, LogManager *log_manager,
-                                       std::atomic<bool> &is_running)
-    : buffer_(buffer_manager), log_manager_(log_manager) {
-  Ensure(!(FLAGS_txn_mvcc && FLAGS_txn_lock_inpage));
-
-  if (FLAGS_txn_mvcc) {
-    version_manager_       = std::make_unique<mvcc::VersionManager>();
-    lock_manager_          = std::make_unique<mvcc::LockManager>(version_manager_.get());
-    background_version_gc_ = std::thread([&]() {
-      while (is_running.load(std::memory_order_relaxed)) {
-        version_manager_->Sweep();
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-      }
-    });
-  } else if (!FLAGS_txn_lock_inpage) {
-    lock_manager_          = std::make_unique<svcc::LockManager>();
-    background_version_gc_ = std::thread();
-  } else {
-    Ensure(((svcc::inpage::IsNextKeyLocking() || svcc::inpage::IsHierarchicalLocking())
-            && (svcc::inpage::IsNoWait() || svcc::inpage::IsWaitDie())));
-
-    if (svcc::inpage::IsNextKeyLocking()) {
-      inpage_lock_manager_ = std::make_unique<svcc::inpage::NextKeyLockManager>();
-    } else {
-      inpage_lock_manager_ = std::make_unique<svcc::inpage::HierarchicalLockManager>();
-    }
-
-    background_version_gc_ = std::thread();
-  }
-};
-
-TransactionManager::~TransactionManager() {
-  if (background_version_gc_.joinable()) {
-    background_version_gc_.join();  // blocks until thread finishes
-  }
-}
+TransactionManager::TransactionManager(buffer::BufferManager *buffer_manager, LogManager *log_manager)
+    : buffer_(buffer_manager), log_manager_(log_manager) {}
 
 auto TransactionManager::ParseIsolationLevel(const std::string &str) -> IsolationLevel {
   if (str == "ser") { return IsolationLevel::SERIALIZABLE; }
@@ -128,23 +58,7 @@ void TransactionManager::CommitTransaction() {
   auto &txn    = Transaction::active_txn;
   Ensure(txn.state == Transaction::State::STARTED);
 
-  // Assign timestamp and Release locks according to Concurrency Control
   txn.commit_ts = global_clock++;
-  if (txn.iso_level > IsolationLevel::READ_UNCOMMITTED) {
-    if (inpage_lock_manager_ != nullptr) {
-      inpage_lock_manager_->ReleaseAllLocks(txn.start_ts, txn.worker_id,
-                                            [](const LockableTuple *, std::span<const u8>) {}, ReleaseInPageLock);
-    } else {
-      lock_manager_->ReleaseAllLocks(txn.start_ts, [&](const LockableTuple *tuple, timestamp_t, std::span<const u8>) {
-        // This lambda -- Updating tuple's TS -- will only be triggered by MVCC impl
-        if (FLAGS_txn_mvcc) {
-          auto index = reinterpret_cast<storage::BTree *>(catalog[tuple->tree_id]);
-          index->UpdateTimestamp({const_cast<u8 *>(tuple->key), tuple->key_len}, txn.commit_ts);
-        }
-      });
-    }
-    assert(EmptyLockManagerLocalSet());
-  }
 
   // Update transactional context of current txn
   txn.state = Transaction::State::READY_TO_COMMIT;
@@ -175,33 +89,6 @@ void TransactionManager::CommitTransaction() {
     DurableCommit(txn, txn.stats.precommit);
     if (start_profiling) { statistics::precommited_txn[LeanStore::worker_thread_id] += 1; }
   }
-
-  // Advance safe commit ts in version manager
-  if (FLAGS_txn_mvcc) { version_manager_->AdvanceLocalTimestamp(LeanStore::worker_thread_id, txn.commit_ts); }
-}
-
-auto TransactionManager::EmptyLockManagerLocalSet() -> bool {
-  if (inpage_lock_manager_ != nullptr) {
-    return inpage_lock_manager_->EmptyLocalSet();
-  }
-  return lock_manager_->EmptyLocalSet();
-}
-
-auto TransactionManager::ValidateReadSet() -> bool {
-  auto &txn = Transaction::active_txn;
-
-  // Only validate read set if running under SERIALIZABLE level with MVCC
-  if (!FLAGS_txn_mvcc || txn.iso_level < IsolationLevel::SERIALIZABLE) { return true; }
-  auto mvcc_lock_manager = reinterpret_cast<mvcc::LockManager *>(lock_manager_.get());
-  auto satisfy_occ       = true;
-  // TODO(XXX): Implement the follow atomic-way
-  // Yes: https://pages.cs.wisc.edu/~yxy/cs764-f20/slides/L24.pdf - Slide 10
-  mvcc_lock_manager->ValidateReadSet([&](const LockableTuple *tuple, timestamp_t tuple_ts) {
-    auto index            = reinterpret_cast<storage::BTree *>(catalog[tuple->tree_id]);
-    auto current_tuple_ts = index->GetTimestamp({const_cast<u8 *>(tuple->key), tuple->key_len});
-    if (current_tuple_ts != tuple_ts) { satisfy_occ = false; }
-  });
-  return satisfy_occ;
 }
 
 void TransactionManager::AbortTransaction() {
@@ -209,23 +96,7 @@ void TransactionManager::AbortTransaction() {
   auto &logger = log_manager_->LocalLogWorker();
   Ensure(txn.IsRunning());
 
-  // Iterate through lock_manager.write_set_ and re-install undo payload
-  // If the undo payload is empty -> prev version does not exist, call tree delete
-  // Otherwise, call tree update
   txn.commit_ts = global_clock++;
-  if (txn.iso_level > IsolationLevel::READ_UNCOMMITTED) {
-    if (inpage_lock_manager_ != nullptr) {
-      inpage_lock_manager_->ReleaseAllLocks(txn.start_ts, txn.worker_id, UndoWrite, ReleaseInPageLock);
-    } else {
-      lock_manager_->ReleaseAllLocks(
-        txn.start_ts, [](const LockableTuple *tuple, timestamp_t undo_ts, std::span<const u8> payload) {
-          // undo_ts is only used by MVCC, SVCC passes INVALID_TS
-          Transaction::TUPLE_UNDO_TIMESTAMP = undo_ts;
-          UndoWrite(tuple, payload);
-        });
-    }
-  }
-  assert(EmptyLockManagerLocalSet());
 
   // TODO(XXX): To fully support recovery, need to generate CLRs (compensation log record) here
   // before generating TX_ABORT log entry

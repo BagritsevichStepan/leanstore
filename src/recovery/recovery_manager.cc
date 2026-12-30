@@ -155,10 +155,6 @@ void RecoveryManager::Redo() {
     if (pid % FLAGS_wal_recovery_threads == LeanStore::worker_thread_id) {
       ExclusiveGuard<storage::BTreeNode> page(buffer_, pid);
       PerPageRedo(page, pid);
-      // SVCC in-page locking: a recovered leaf gets its lock state
-      if (!page->IsInner()) {
-        buffer_->InitLockState(pid);
-      }
     }
   }
 }
@@ -275,7 +271,7 @@ void RecoveryManager::RedoLog(ExclusiveGuard<storage::BTreeNode> &page, const re
     } break;
     case WalType::REMOVE: {
       auto rm = reinterpret_cast<const WALRemove *>(entry);
-      page->RemoveSlot(rm->slot_id, false);
+      page->RemoveSlot(rm->slot_id);
     } break;
     case WalType::AFTER_IMAGE: {
       auto ai = reinterpret_cast<const WALAfterImage *>(entry);

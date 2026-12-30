@@ -4,25 +4,11 @@
 #include "storage/btree/node.h"
 #include "storage/page.h"
 #include "sync/page_state.h"
-#include "transaction/lockable_tuple.h"
-#include "transaction/cc_mode.h"
-#include "transaction/mvcc/lock_manager.h"
-#include "transaction/svcc/inpage/lockable_page.h"
-#include "transaction/svcc/inpage/manager/inpage_lock_manager.h"
 
-#include <array>
 #include <stdexcept>
 #include <type_traits>
 
 namespace leanstore::sync {
-
-using transaction::IsSvccInPageLock;
-using transaction::IsolationLevel;
-using transaction::LockableTuple;
-using transaction::svcc::inpage::IsHierarchicalLocking;
-using transaction::svcc::inpage::LockablePage;
-using transaction::svcc::inpage::LockPolicyParams;
-using transaction::svcc::inpage::LockScope;
 
 template <class PageClass>
 PageGuard<PageClass>::PageGuard() : PageGuard<PageClass>(nullptr, 0, GuardMode::MOVED) {}
@@ -59,17 +45,6 @@ auto PageGuard<PageClass>::GSN() -> timestamp_t {
 }
 
 template <class PageClass>
-auto PageGuard<PageClass>::OwnTuple(leng_t tree_id, std::span<u8> key) -> bool {
-  auto &txn = TM::active_txn;
-  Ensure(txn.IsRunning());
-  if (FLAGS_txn_mvcc) {
-    LOCKABLE_TUPLE_STACK(lockable, key, tree_id);
-    return transaction::mvcc::LockManager::OwnTuple(lockable);
-  }
-  return false;  // SVCC does not use this API
-}
-
-template <class PageClass>
 auto PageGuard<PageClass>::Validate() -> bool {
   return true;
 }
@@ -78,207 +53,8 @@ template <class PageClass>
 void PageGuard<PageClass>::ValidateOrRestart([[maybe_unused]] bool auto_moved) {}
 
 template <class PageClass>
-auto PageGuard<PageClass>::LockInPage([[maybe_unused]] std::span<const InPageLockRequest> requests,
-                                      [[maybe_unused]] std::span<u8> undo_payload,
-                                      [[maybe_unused]] bool exclusive) -> bool {
-  UnreachableCode();
-}
-
-template <>
-auto PageGuard<storage::BTreeNode>::LockInPage(std::span<const InPageLockRequest> requests,
-                                               std::span<u8> undo_payload, bool exclusive) -> bool {
-  auto lock_state = buffer_->BufferFramePage(page_id_).lock_state.get();
-
-  if (lock_state == nullptr) {
-    // Only leaves hold locks: an optimistic traversal read an inner node as a leaf, its validation fails
-    ValidateOrRestart(false);
-    UnreachableCode();
-  }
-
-  auto &txn = TM::active_txn;
-  auto *lock_manager = txn.InPageLockManager();
-  const LockPolicyParams policy{txn.worker_id, txn.start_ts, exclusive};
-  const LockablePage page(*this, *lock_state);
-
-  for (const auto &[key, scope] : requests) {
-    if (!lock_manager->TryLock(key, page, {policy, scope}, undo_payload)) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
-template <class PageClass>
-auto PageGuard<PageClass>::TryLockShared(leng_t tree_id, std::span<u8> key) -> bool {
-  auto &txn = TM::active_txn;
-  Ensure(txn.IsRunning() && !IsSvccInPageLock());
-  if (txn.iso_level >= transaction::IsolationLevel::SNAPSHOT_ISOLATION) {
-    LOCKABLE_TUPLE_STACK(lockable, key, tree_id);
-    if (FLAGS_txn_mvcc && transaction::mvcc::LockManager::OwnTuple(lockable)) {
-      return true;
-    }
-    return txn.LockManager()->TryLockShared(txn.start_ts, lockable);
-  }
-  return true;
-}
-
-template <class PageClass>
-auto PageGuard<PageClass>::TryLock(leng_t tree_id, timestamp_t tuple_ts, std::span<u8> undo_payload, std::span<u8> key)
-  -> bool {
-  auto &txn = TM::active_txn;
-  Ensure(txn.IsRunning() && !IsSvccInPageLock());
-  if (txn.iso_level >= transaction::IsolationLevel::SNAPSHOT_ISOLATION) {
-    LOCKABLE_TUPLE_STACK(lockable, key, tree_id);
-    return txn.LockManager()->TryLock(txn.start_ts, tuple_ts, undo_payload, lockable);
-  }
-  return true;
-}
-
-template <class PageClass>
-auto PageGuard<PageClass>::LockGapOwnerInPage([[maybe_unused]] leng_t tree_id,
-                                              [[maybe_unused]] leng_t pos,
-                                              [[maybe_unused]] const LockableTuple *exact_key,
-                                              [[maybe_unused]] std::span<u8> undo_payload,
-                                              [[maybe_unused]] bool exclusive) -> bool {
-  UnreachableCode();
-}
-
-template <>
-auto PageGuard<storage::BTreeNode>::LockGapOwnerInPage(leng_t tree_id, leng_t pos, const LockableTuple *exact_key,
-                                                       std::span<u8> undo_payload, bool exclusive) -> bool {
-  auto *node = Ptr();
-  const u32 gap_owner_key_len = node->GetFullKeyOrUpperFenceLength(pos);
-
-  if (gap_owner_key_len > storage::BTreeNode::MAX_RECORD_SIZE) {
-    ValidateOrRestart(false);
-    UnreachableCode();
-  }
-
-  LOCKABLE_TUPLE_STACK_RESERVE(gap_owner, gap_owner_key_len, tree_id);
-  node->GetFullKeyOrUpperFence(pos, gap_owner_key_len, gap_owner->key);
-
-  const std::array<InPageLockRequest, 2> requests{
-    {{gap_owner, LockScope(false, true)}, {exact_key, LockScope(true, true)}}};
-  const size_t request_count = (exact_key != nullptr) ? 2 : 1;
-
-  return LockInPage(std::span(requests).first(request_count), undo_payload, exclusive);
-}
-
-template <class PageClass>
-auto PageGuard<PageClass>::TryLockRead(leng_t tree_id, std::span<u8> key, leng_t pos, bool found) -> bool {
-  auto &txn = TM::active_txn;
-  Ensure(txn.IsRunning() && IsSvccInPageLock());
-
-  if (txn.iso_level < IsolationLevel::SNAPSHOT_ISOLATION) {
-    return true;
-  }
-
-  if (IsHierarchicalLocking() || found) {
-    LOCKABLE_TUPLE_STACK(lockable, key, tree_id);
-    const InPageLockRequest request{lockable, LockScope(true, false)};
-    return LockInPage({&request, 1}, {}, false);
-  }
-
-  return LockGapOwnerInPage(tree_id, pos, nullptr, {}, false);
-}
-
-template <class PageClass>
-auto PageGuard<PageClass>::TryLockInsert(leng_t tree_id, std::span<u8> key, leng_t pos) -> bool {
-  auto &txn = TM::active_txn;
-  Ensure(txn.IsRunning() && IsSvccInPageLock());
-
-  if (txn.iso_level < IsolationLevel::SNAPSHOT_ISOLATION) {
-    return true;
-  }
-
-  LOCKABLE_TUPLE_STACK(lockable, key, tree_id);
-
-  if (IsHierarchicalLocking()) {
-    const InPageLockRequest request{lockable, LockScope(true, false)};
-    return LockInPage({&request, 1}, {}, true);
-  }
-
-  return LockGapOwnerInPage(tree_id, pos, lockable, {}, true);
-}
-
-template <class PageClass>
-auto PageGuard<PageClass>::TryLockUpdate(leng_t tree_id, std::span<u8> undo_payload, std::span<u8> key) -> bool {
-  auto &txn = TM::active_txn;
-  Ensure(txn.IsRunning() && IsSvccInPageLock());
-
-  if (txn.iso_level < IsolationLevel::SNAPSHOT_ISOLATION) {
-    return true;
-  }
-
-  LOCKABLE_TUPLE_STACK(lockable, key, tree_id);
-  const InPageLockRequest request{lockable, LockScope(true, false)};
-  return LockInPage({&request, 1}, undo_payload, true);
-}
-
-template <class PageClass>
-auto PageGuard<PageClass>::TryLockDelete(leng_t tree_id, std::span<u8> undo_payload, std::span<u8> key,
-                                         leng_t pos) -> bool {
-  auto &txn = TM::active_txn;
-  Ensure(txn.IsRunning() && IsSvccInPageLock());
-
-  if (txn.iso_level < IsolationLevel::SNAPSHOT_ISOLATION) {
-    return true;
-  }
-
-  LOCKABLE_TUPLE_STACK(lockable, key, tree_id);
-
-  if (IsHierarchicalLocking()) {
-    const InPageLockRequest request{lockable, LockScope(true, false)};
-    return LockInPage({&request, 1}, undo_payload, true);
-  }
-
-  return LockGapOwnerInPage(tree_id, pos + 1, lockable, undo_payload, true);
-}
-
-template <class PageClass>
-auto PageGuard<PageClass>::TryLockScanLeaf(leng_t tree_id) -> bool {
-  auto &txn = TM::active_txn;
-  Ensure(txn.IsRunning() && IsSvccInPageLock());
-
-  if (!IsHierarchicalLocking() || txn.iso_level < IsolationLevel::SNAPSHOT_ISOLATION) {
-    return true;
-  }
-
-  LOCKABLE_TUPLE_STACK_RESERVE(lockable, 0, tree_id);
-  const InPageLockRequest request{lockable, LockScope(false, true)};
-  return LockInPage({&request, 1}, {}, false);
-}
-
-template <class PageClass>
-auto PageGuard<PageClass>::TryLockScanRecord(leng_t tree_id, std::span<u8> key) -> bool {
-  auto &txn = TM::active_txn;
-  Ensure(txn.IsRunning() && IsSvccInPageLock());
-
-  if (IsHierarchicalLocking() || txn.iso_level < IsolationLevel::SNAPSHOT_ISOLATION) {
-    return true;
-  }
-
-  LOCKABLE_TUPLE_STACK(lockable, key, tree_id);
-  const InPageLockRequest request{lockable, LockScope(true, true)};
-  return LockInPage({&request, 1}, {}, false);
-}
-
-template <class PageClass>
-auto PageGuard<PageClass>::TryLockScanStop(leng_t tree_id, leng_t pos) -> bool {
-  auto &txn = TM::active_txn;
-  Ensure(txn.IsRunning() && IsSvccInPageLock());
-
-  if (IsHierarchicalLocking() || txn.iso_level < IsolationLevel::SNAPSHOT_ISOLATION) {
-    return true;
-  }
-
-  return LockGapOwnerInPage(tree_id, pos, nullptr, {}, false);
-}
-
-template <class PageClass>
 void PageGuard<PageClass>::DetectGSNDependency() {
-  if (FLAGS_wal_enable && !buffer_->IsSystemPage(page_id_)) {
+  if (FLAGS_wal_enable) {
     auto &txn = TM::active_txn;
     Ensure(txn.IsRunning());
     auto &logger = txn.LogWorker();

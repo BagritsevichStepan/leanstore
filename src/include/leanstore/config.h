@@ -13,8 +13,6 @@ DECLARE_uint32(txn_rate);
 // -------------------------------------------------------------------------------------
 DECLARE_uint64(bm_virtual_gb);
 DECLARE_uint64(bm_alias_block_mb);
-DECLARE_uint64(bm_system_virtual_gb);
-DECLARE_uint64(bm_system_physical_mb);
 DECLARE_uint64(bm_evict_batch_size);
 DECLARE_bool(bm_enable_fair_eviction);
 // -------------------------------------------------------------------------------------
@@ -33,10 +31,6 @@ DECLARE_uint32(wal_recovery_threads);
 // -------------------------------------------------------------------------------------
 DECLARE_bool(txn_debug);
 DECLARE_bool(txn_retry_backoff);
-DECLARE_bool(txn_mvcc);
-DECLARE_bool(txn_lock_inpage);
-DECLARE_string(txn_inpage_lock_policy);
-DECLARE_string(txn_inpage_lock_granularity);
 DECLARE_int32(txn_commit_variant);
 DECLARE_uint32(txn_commit_group_size);
 DECLARE_uint32(txn_queue_size_mb);
