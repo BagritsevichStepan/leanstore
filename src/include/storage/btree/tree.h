@@ -9,6 +9,7 @@
 #include "sync/page_guard/exclusive_guard.h"
 #include "sync/page_guard/optimistic_guard.h"
 #include "sync/page_guard/shared_guard.h"
+#include "transaction/svcc/inline_lock_manager.h"
 
 #include <cstring>
 #include <functional>
@@ -46,6 +47,9 @@ class BTree : public KVInterface {
   auto IsNotEmpty() -> bool;
   auto CountPages() -> u64;
 
+  auto EraseRecord(std::span<u8> key) -> OpResult;
+  void ReleaseLocks(std::span<u8> key, transaction::svcc::HeldLocks &held_locks);
+
  private:
   /* Iterate all pages utilities */
   auto IterateAllNodes(sync::OptimisticGuard<BTreeNode> &node, const std::function<u64(BTreeNode &)> &inner_fn,
@@ -57,6 +61,17 @@ class BTree : public KVInterface {
   auto FindLeafOptimisticWithParent(std::span<u8> key)
     -> std::pair<sync::OptimisticGuard<BTreeNode>, sync::OptimisticGuard<BTreeNode>>;
   auto FindLeafOptimistic(std::span<u8> key) -> sync::OptimisticGuard<BTreeNode>;
+  auto FindRightMostLeaf() -> sync::OptimisticGuard<BTreeNode>;
+
+  auto NeedsLocks() const -> bool;
+  auto TryLockShared(const sync::OptimisticGuard<BTreeNode> &node, leng_t pos, transaction::svcc::LockTarget target)
+    -> bool;
+  auto TryLockExclusive(sync::ExclusiveGuard<BTreeNode> &node, leng_t pos, transaction::svcc::LockTarget target)
+    -> bool;
+  auto TryLockRead(const sync::OptimisticGuard<BTreeNode> &node, leng_t pos, bool found) -> bool;
+  auto LockScanTail(sync::OptimisticGuard<BTreeNode> &node, leng_t pos) -> bool;
+  void ReleaseLocksInLeaf(sync::SharedGuard<BTreeNode> &leaf, std::span<u8> key,
+                          transaction::svcc::HeldLocks &held_locks);
 
   /* Split/Merge utilities */
   void TrySplit(sync::ExclusiveGuard<BTreeNode> &&parent, sync::ExclusiveGuard<BTreeNode> &&node);

@@ -3,6 +3,7 @@
 #include "buffer/buffer_manager.h"
 #include "leanstore/kv_interface.h"
 #include "recovery/log_manager.h"
+#include "transaction/svcc/inline_lock_manager.h"
 #include "transaction/transaction.h"
 
 #include <atomic>
@@ -34,9 +35,11 @@ class TransactionManager {
   friend class Transaction;
   void QueueTransaction(Transaction &txn);
   
+  auto EmptyLockManagerLocalSet() -> bool;
 
   buffer::BufferManager *buffer_;
   recovery::LogManager *log_manager_;
+  std::unique_ptr<svcc::InlineLockManager> inline_lock_manager_;
 };
 
 }  // namespace leanstore::transaction

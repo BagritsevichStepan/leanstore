@@ -29,6 +29,9 @@ class GroupCommitExecutor;
 namespace leanstore::transaction {
 
 class TransactionManager;
+namespace svcc {
+class InlineLockManager;
+}
 
 enum class IsolationLevel : u8 {
   READ_UNCOMMITTED = 0,
@@ -72,6 +75,7 @@ class Transaction {
   auto SerializedSize() const -> u64;
   auto LogWorker() -> recovery::LogWorker &;
   auto BufferPool() -> buffer::BufferManager *;
+  auto InlineLockManager() -> transaction::svcc::InlineLockManager *;
 
   // Txn context - public interfaces
   auto TxnID() -> txnid_t { return start_ts; }

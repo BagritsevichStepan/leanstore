@@ -15,6 +15,7 @@ class SharedGuard : public PageGuard<PageClass> {
   SharedGuard(buffer::BufferManager *buffer, pageid_t pid);
   SharedGuard(SharedGuard &&other) noexcept;
   explicit SharedGuard(OptimisticGuard<PageClass> &&other) noexcept(false);
+  explicit SharedGuard(const OptimisticGuard<PageClass> &other) noexcept(false);
   auto operator=(SharedGuard &&other) noexcept(false) -> SharedGuard &;
   ~SharedGuard() noexcept;
 

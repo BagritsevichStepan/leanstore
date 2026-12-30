@@ -48,6 +48,10 @@ auto Transaction::LogWorker() -> recovery::LogWorker & { return manager_->log_ma
 
 auto Transaction::BufferPool() -> buffer::BufferManager * { return manager_->buffer_; }
 
+auto Transaction::InlineLockManager() -> transaction::svcc::InlineLockManager * {
+  return manager_->inline_lock_manager_.get();
+}
+
 /**
  * @brief Serialize the txn's GSN into a buffer
  * Format, assuming the GSN unordered map stores info of W-2, W-9, and W-5:

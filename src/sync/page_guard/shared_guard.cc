@@ -28,6 +28,24 @@ SharedGuard<PageClass>::SharedGuard(OptimisticGuard<PageClass> &&other) noexcept
 }
 
 template <class PageClass>
+SharedGuard<PageClass>::SharedGuard(const OptimisticGuard<PageClass> &other) noexcept(false)
+    : PageGuard<PageClass>(other.buffer_, other.page_id_, GuardMode::SHARED) {
+  assert(other.mode_ == GuardMode::OPTIMISTIC);
+  auto &page_state = this->buffer_->GetPageState(this->page_id_);
+
+  for (auto counter = 0;; counter++) {
+    const u64 state = page_state.StateAndVersion().load();
+    if (PageState::Version(state) != PageState::Version(other.old_version_)) {
+      throw RestartException();
+    }
+    if (page_state.TryLockShared(state)) {
+      return;
+    }
+    AsmYield(counter);
+  }
+}
+
+template <class PageClass>
 auto SharedGuard<PageClass>::operator=(SharedGuard<PageClass> &&other) noexcept(false) -> SharedGuard & {
   assert(other.mode_ == GuardMode::SHARED);
   if (this->mode_ == GuardMode::SHARED) { this->buffer_->GetPageState(this->page_id_).UnlockShared(); }

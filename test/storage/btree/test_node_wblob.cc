@@ -86,7 +86,7 @@ TEST_P(TestBTreeNodeWithBlob, NormalOperation) {
   // Check node properties
   EXPECT_EQ(node->header.count, 2);
   EXPECT_EQ(node->header.prefix_len, 0);
-  EXPECT_EQ(node->header.space_used, blob->MallocSize() * 2);
+  EXPECT_EQ(node->header.space_used, (blob->MallocSize() + sizeof(TupleHeader)) * 2);
 
   // Check Hints & Slots
   for (auto &hint : node->header.hints) { EXPECT_EQ(std::memcmp(random_blob[0].data(), hint.data(), 4), 0); }
@@ -117,7 +117,7 @@ TEST_P(TestBTreeNodeWithBlob, NormalOperation) {
   // Check node properties again
   EXPECT_EQ(node->header.count, 1);
   EXPECT_EQ(node->header.prefix_len, 0);
-  EXPECT_EQ(node->header.space_used, blob->MallocSize());
+  EXPECT_EQ(node->header.space_used, blob->MallocSize() + sizeof(TupleHeader));
   EXPECT_EQ(node->slots[0].key_length, blob->MallocSize());
   EXPECT_EQ(blob_manager_->BlobStateComparison(bigger_blob, node->GetKey(0)), 0);
 
@@ -138,7 +138,8 @@ TEST_P(TestBTreeNodeWithBlob, TestSplitAndMerge) {
   u64 blob_hdl_sz = blob::BlobState::MallocSize(1);
   auto node       = new (&mem_) BTreeNode(true);
   u64 no_records =
-    std::ceil(static_cast<double>(PAGE_SIZE - sizeof(BTreeNodeHeader)) / (blob_hdl_sz + sizeof(PageSlot)));
+    std::ceil(static_cast<double>(PAGE_SIZE - sizeof(BTreeNodeHeader)) /
+              (blob_hdl_sz + sizeof(PageSlot) + sizeof(TupleHeader)));
 
   // initialize small tree
   std::unordered_map<storage::BTreeNode *, pageid_t> pid_map;
@@ -178,7 +179,7 @@ TEST_P(TestBTreeNodeWithBlob, TestSplitAndMerge) {
   // Check node properties
   EXPECT_EQ(node->header.count, no_records - 1);
   EXPECT_EQ(node->header.prefix_len, 0);
-  EXPECT_EQ(node->header.space_used, blob_hdl_sz * (no_records - 1));
+  EXPECT_EQ(node->header.space_used, (blob_hdl_sz + sizeof(TupleHeader)) * (no_records - 1));
 
   // Try Split
   auto sep_info = node->FindSeparator(cmp_);
@@ -195,7 +196,7 @@ TEST_P(TestBTreeNodeWithBlob, TestSplitAndMerge) {
   EXPECT_EQ(node->header.count, sep_info.slot + 1);
   EXPECT_EQ(node->header.prefix_len, 0);
   EXPECT_EQ(node->header.space_used,
-            blob_hdl_sz * (sep_info.slot + 1) + blob_hdl_sz);  // all keys + right fence
+            (blob_hdl_sz + sizeof(TupleHeader)) * (sep_info.slot + 1) + blob_hdl_sz);  // all keys + right fence
   EXPECT_EQ(node->header.next_leaf_node, pid_map[new_leaf.get()]);
   EXPECT_EQ(parent->header.count, 1);
   EXPECT_EQ(parent->header.prefix_len, 0);
@@ -208,7 +209,8 @@ TEST_P(TestBTreeNodeWithBlob, TestSplitAndMerge) {
   EXPECT_EQ(new_leaf->header.count, no_records - node->header.count);
   EXPECT_EQ(new_leaf->header.prefix_len, 0);
   EXPECT_EQ(new_leaf->header.space_used,
-            blob_hdl_sz * (no_records - node->header.count) + blob_hdl_sz);  // all keys + left fence
+            (blob_hdl_sz + sizeof(TupleHeader)) * (no_records - node->header.count) +
+              blob_hdl_sz);  // all keys + left fence
 
   // Try Blob Lookup on parent
   for (size_t idx = 0; idx < no_records; idx++) {

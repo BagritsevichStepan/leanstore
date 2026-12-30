@@ -11,7 +11,7 @@ namespace leanstore::buffer {
  */
 struct BufferFrame {
   wid_t last_writer;     // the id of last worker who modifies this page since its last flush
-  u64 last_written_gsn;  // the last gsn that this extent/page was written to storage
+  std::atomic<u64> last_written_gsn;  // the last gsn that this extent/page was written to storage
 
   void Init();
 };

@@ -6,6 +6,7 @@
 #include "storage/blob/blob_state.h"
 #include "storage/page.h"
 #include "sync/hybrid_latch.h"
+#include "transaction/svcc/inline_lock.h"
 
 #include <span>
 #include <string>
@@ -83,6 +84,14 @@ struct PageSlot {
   std::array<u8, 4> head;
 } __attribute__((packed));
 
+struct TupleHeader {
+  transaction::svcc::InlineLock key_lock;
+  transaction::svcc::InlineLock range_lock;
+  bool is_deleted = false;
+};
+
+static_assert(sizeof(TupleHeader) == 3);
+
 // -------------------------------------------------------------------------------------
 struct BTreeNodeHeader {
   static constexpr u64 SIZE_UNDER_FULL = 3 * PAGE_SIZE / 4;  // merge nodes below this size
@@ -99,6 +108,7 @@ struct BTreeNodeHeader {
   FenceKeySlot upper_fence = {0, 0};  // inclusive
 
   bool is_leaf;
+  transaction::svcc::InlineLock tail_range_lock;
   leng_t count       = 0;
   leng_t space_used  = 0;                               // space used to store all key + payload
   leng_t data_offset = static_cast<leng_t>(PAGE_SIZE);  // where we start moving payload to
@@ -129,7 +139,7 @@ template <class NodeHeader>
 class alignas(PAGE_SIZE) BTreeNodeImpl : public PageHeader {
  public:
   static constexpr u32 MAX_RECORD_SIZE =
-    ((PAGE_SIZE - sizeof(NodeHeader) - sizeof(PageHeader) - (3 * sizeof(PageSlot)))) / 3;
+    ((PAGE_SIZE - sizeof(NodeHeader) - sizeof(PageHeader) - (3 * (sizeof(PageSlot) + sizeof(TupleHeader))))) / 3;
 
   NodeHeader header;
   PageSlot slots[(PAGE_SIZE - sizeof(NodeHeader) - sizeof(PageHeader)) / sizeof(PageSlot)];
@@ -165,6 +175,7 @@ class alignas(PAGE_SIZE) BTreeNodeImpl : public PageHeader {
 
   // Get data utilities
   auto GetKey(leng_t slot_id) -> u8 *;  // NOTE: this won't return the prefix
+  auto GetTupleHeader(leng_t slot_id) -> TupleHeader &;
   auto GetPayload(leng_t slot_id) -> std::span<u8>;
   auto GetChild(leng_t slot_id) -> pageid_t;
   void GetSeparatorKey(u8 *out_separator_key, const SeparatorInfo &info);

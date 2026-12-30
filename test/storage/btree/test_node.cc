@@ -91,8 +91,8 @@ TEST_F(TestBTreeNode, NormalOperation) {
   PrepareData<int>(node, data, true);
   EXPECT_EQ(node->header.prefix_len, 0);
   EXPECT_EQ(node->header.count, NO_RECORDS);
-  EXPECT_EQ(node->header.space_used, sizeof(int) * 2 * NO_RECORDS);
-  EXPECT_EQ(node->header.data_offset, PAGE_SIZE - sizeof(int) * 2 * NO_RECORDS);
+  EXPECT_EQ(node->header.space_used, (sizeof(int) * 2 + sizeof(storage::TupleHeader)) * NO_RECORDS);
+  EXPECT_EQ(node->header.data_offset, PAGE_SIZE - (sizeof(int) * 2 + sizeof(storage::TupleHeader)) * NO_RECORDS);
 
   // Insert & Search
   for (auto &pair : data) {
@@ -160,7 +160,7 @@ TEST_F(TestBTreeNode, NormalOperationWithPrefix) {
     std::span key{reinterpret_cast<u8 *>(pair.first.data()), pair.first.size()};
     std::span payload{reinterpret_cast<u8 *>(&pair.second), sizeof(leng_t)};
     node->InsertKeyValue(key, payload, cmp_);
-    expected_space_used += sizeof(leng_t) + key.size() - node->header.prefix_len;
+    expected_space_used += sizeof(leng_t) + sizeof(storage::TupleHeader) + key.size() - node->header.prefix_len;
     EXPECT_EQ(node->header.space_used, expected_space_used);
   }
   EXPECT_EQ(node->header.count, NO_RECORDS);

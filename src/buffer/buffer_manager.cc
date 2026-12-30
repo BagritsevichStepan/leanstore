@@ -225,11 +225,11 @@ auto BufferManager::PageIsDirty(pageid_t page_id) -> bool {
 }
 
 /**
- * With WAL, a modification advances p_gsn, which makes the page dirty.
- * Without WAL, p_gsn never advances (it stays >= 1 since the allocation): reset last_written_gsn instead
+ * p_gsn only advances with a WAL entry, i.e. not without WAL (it stays >= 1 since the allocation) and not when only a
+ * lock in the page changes: reset last_written_gsn instead
  */
 void BufferManager::MarkModified(pageid_t page_id) {
-  if (FLAGS_wal_enable || IsExtent(page_id)) {
+  if (IsExtent(page_id)) {
     return;
   }
 
@@ -369,8 +369,7 @@ void BufferManager::Evict() {
              * That is, if the blob is not flushed yet, its PageState should be EXCLUSIVE,
              *  and all EXCLUSIVE pages can't be moved to any other state before being moved to UNLOCKED
              */
-            assert((IsExtent(pid) && sync::PageState::LockState(v) != sync::PageState::EXCLUSIVE) ||
-                   (!PageIsDirty(pid) && !IsExtent(pid)));
+            assert(!IsExtent(pid) || sync::PageState::LockState(v) != sync::PageState::EXCLUSIVE);
             to_evict.push_back(pid);
           }
           break;
@@ -409,6 +408,14 @@ void BufferManager::Evict() {
       ps.UnlockShared();
     }
   }
+
+  std::erase_if(to_evict, [&](pageid_t pid) {
+    const bool is_modified = !IsExtent(pid) && PageIsDirty(pid);
+    if (is_modified) {
+      GetPageState(pid).UnlockExclusive();
+    }
+    return is_modified;
+  });
 
   // 4. remove from page table
   u64 evict_size = 0;

@@ -19,7 +19,9 @@ namespace leanstore::transaction {
 thread_local timestamp_t TransactionManager::previous_completed_time = 0;
 
 TransactionManager::TransactionManager(buffer::BufferManager *buffer_manager, LogManager *log_manager)
-    : buffer_(buffer_manager), log_manager_(log_manager) {}
+    : buffer_(buffer_manager),
+      log_manager_(log_manager),
+      inline_lock_manager_(std::make_unique<svcc::InlineLockManager>()) {}
 
 auto TransactionManager::ParseIsolationLevel(const std::string &str) -> IsolationLevel {
   if (str == "ser") { return IsolationLevel::SERIALIZABLE; }
@@ -58,7 +60,12 @@ void TransactionManager::CommitTransaction() {
   auto &txn    = Transaction::active_txn;
   Ensure(txn.state == Transaction::State::STARTED);
 
+  // Assign timestamp and release locks
   txn.commit_ts = global_clock++;
+  if (txn.iso_level > IsolationLevel::READ_UNCOMMITTED) {
+    inline_lock_manager_->ReleaseAllLocks();
+    assert(EmptyLockManagerLocalSet());
+  }
 
   // Update transactional context of current txn
   txn.state = Transaction::State::READY_TO_COMMIT;
@@ -91,12 +98,21 @@ void TransactionManager::CommitTransaction() {
   }
 }
 
+auto TransactionManager::EmptyLockManagerLocalSet() -> bool {
+  return inline_lock_manager_->EmptyLocalSet();
+}
+
 void TransactionManager::AbortTransaction() {
   auto &txn    = Transaction::active_txn;
   auto &logger = log_manager_->LocalLogWorker();
   Ensure(txn.IsRunning());
 
   txn.commit_ts = global_clock++;
+  if (txn.iso_level > IsolationLevel::READ_UNCOMMITTED) {
+    inline_lock_manager_->UndoWrites();
+    inline_lock_manager_->ReleaseAllLocks();
+  }
+  assert(EmptyLockManagerLocalSet());
 
   // TODO(XXX): To fully support recovery, need to generate CLRs (compensation log record) here
   // before generating TX_ABORT log entry

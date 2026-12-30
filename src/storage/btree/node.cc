@@ -224,6 +224,7 @@ void BTreeNodeImpl<NodeHeader>::Compactify(const ComparisonLambda &cmp) {
   tmp.SetFences(GetLowerFence(), GetUpperFence(), cmp);
   CopyKeyValueRange(&tmp, 0, 0, header.count);
   tmp.header.right_most_child = header.right_most_child;
+  tmp.header.tail_range_lock = header.tail_range_lock;
   // Clone tmp back into this, and then generate hint again
   CopyNodeContent(this, &tmp);
   MakeHint();
@@ -242,7 +243,7 @@ auto BTreeNodeImpl<NodeHeader>::FreeSpaceAfterCompaction() -> leng_t {
 
 template <class NodeHeader>
 auto BTreeNodeImpl<NodeHeader>::SpaceRequiredForKV(leng_t key_len, leng_t payload_len) -> leng_t {
-  return sizeof(PageSlot) + (key_len - header.prefix_len) + payload_len;
+  return sizeof(PageSlot) + (key_len - header.prefix_len) + payload_len + header.is_leaf * sizeof(TupleHeader);
 }
 
 template <class NodeHeader>
@@ -256,10 +257,15 @@ auto BTreeNodeImpl<NodeHeader>::GetKey(leng_t slot_id) -> u8 * {
   return Ptr() + slots[slot_id].offset;
 }
 
+template <class NodeHeader>
+auto BTreeNodeImpl<NodeHeader>::GetTupleHeader(leng_t slot_id) -> TupleHeader & {
+  return *reinterpret_cast<TupleHeader *>(GetPayload(slot_id).data() - sizeof(TupleHeader));
+}
+
 /* Return memory addr of the payload */
 template <class NodeHeader>
 auto BTreeNodeImpl<NodeHeader>::GetPayload(leng_t slot_id) -> std::span<u8> {
-  auto data_offset = slots[slot_id].offset + slots[slot_id].key_length;
+  auto data_offset = slots[slot_id].offset + slots[slot_id].key_length + header.is_leaf * sizeof(TupleHeader);
   return {Ptr() + data_offset, slots[slot_id].payload_length};
 }
 
@@ -381,7 +387,7 @@ template <class NodeHeader>
 void BTreeNodeImpl<NodeHeader>::StoreRecordDataWithoutPrefix(leng_t slot_id, std::span<u8> key_no_prefix,
                                                              std::span<const u8> payload) {
   u8 *key             = key_no_prefix.data();
-  auto required_space = key_no_prefix.size() + payload.size();
+  auto required_space = key_no_prefix.size() + payload.size() + header.is_leaf * sizeof(TupleHeader);
   // update page metadata
   header.data_offset -= required_space;
   header.space_used += required_space;
@@ -392,6 +398,9 @@ void BTreeNodeImpl<NodeHeader>::StoreRecordDataWithoutPrefix(leng_t slot_id, std
   // copy record content into the page
   std::memcpy(GetKey(slot_id), key, key_no_prefix.size());
   std::memcpy(GetPayload(slot_id).data(), payload.data(), payload.size());
+  if (header.is_leaf) {
+    GetTupleHeader(slot_id) = TupleHeader();
+  }
 }
 
 /**
@@ -421,6 +430,7 @@ template <class NodeHeader>
 auto BTreeNodeImpl<NodeHeader>::RemoveSlot(leng_t slot_id) -> bool {
   header.space_used -= slots[slot_id].key_length;
   header.space_used -= slots[slot_id].payload_length;
+  header.space_used -= header.is_leaf * sizeof(TupleHeader);
   std::move(&slots[slot_id + 1], &slots[header.count], &slots[slot_id]);
   header.count--;
   MakeHint();
@@ -466,6 +476,11 @@ void BTreeNodeImpl<NodeHeader>::CopyKeyValueRange(BTreeNodeImpl<NodeHeader> *dst
     dst->header.count += src_count;
   } else {
     for (auto idx = 0; idx < src_count; idx++) { CopyKeyValue(dst, src_slot + idx, dst_slot + idx); }
+  }
+  if (header.is_leaf) {
+    for (auto idx = 0; idx < src_count; idx++) {
+      dst->GetTupleHeader(dst_slot + idx) = GetTupleHeader(src_slot + idx);
+    }
   }
   assert((dst->Ptr() + dst->header.data_offset) >= reinterpret_cast<u8 *>(dst->slots + dst->header.count));
 }
@@ -562,6 +577,7 @@ void BTreeNodeImpl<NodeHeader>::SplitNode(BTreeNodeImpl<NodeHeader> *parent, BTr
     if (node_right != nullptr) {
       CopyKeyValueRange(node_right, 0, node_left->header.count, header.count - node_left->header.count);
       node_right->header.next_leaf_node = header.next_leaf_node;
+      node_right->header.tail_range_lock = header.tail_range_lock;
     }
   } else {
     // in inner node split, moves the separator key move to parent node
@@ -605,6 +621,7 @@ auto BTreeNodeImpl<NodeHeader>::MergeNodes(leng_t left_slot_id, BTreeNodeImpl<No
     right->CopyKeyValueRange(&tmp, header.count, 0, right->header.count);
     // update metadata for new node
     tmp.header.next_leaf_node = right->header.next_leaf_node;
+    tmp.header.tail_range_lock = right->header.tail_range_lock;
   } else {
     assert((right->IsInner()) && (parent->IsInner()));
     // calculate the upper bound on space used of the new node
