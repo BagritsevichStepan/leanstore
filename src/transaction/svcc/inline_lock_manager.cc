@@ -74,6 +74,19 @@ auto InlineLockManager::IsLockedByOther(leng_t tree_id, Leaf &leaf, leng_t pos) 
   return held_key_it == held_keys.end() || held_key_it->second.mode != InlineLock::Mode::EXCLUSIVE;
 }
 
+auto InlineLockManager::HasConflict(leng_t tree_id, std::span<const u8> key, const InlineLock &key_lock,
+                                    bool exclusive) -> bool {
+  if (!key_lock.HasConflict(InlineLock::Mode::NONE, exclusive)) {
+    return false;
+  }
+
+  LOCKABLE_TUPLE_STACK(tuple, key, tree_id);
+
+  const auto &held_keys = GetWorkerLocalState().held_keys;
+  const auto held_key_it = held_keys.find(tuple);
+  return held_key_it == held_keys.end() || key_lock.HasConflict(held_key_it->second.mode, exclusive);
+}
+
 void InlineLockManager::LockAbsentKey(leng_t tree_id, std::span<const u8> key) {
   const u32 index = GetAbsentKeyIndex(tree_id, key);
   if (GetWorkerLocalState().held_absent_keys.insert(index).second) {

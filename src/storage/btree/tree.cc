@@ -106,7 +106,7 @@ auto BTree::NeedsLocks() const -> bool {
 }
 
 /* An absent key is only locked once the caller has validated the leaf, which the destructor of its guard does */
-auto BTree::TryLockRead(const OptimisticGuard<BTreeNode> &node, std::span<u8> key, leng_t pos, bool found) -> bool {
+auto BTree::TryLockRead(OptimisticGuard<BTreeNode> &node, std::span<u8> key, leng_t pos, bool found) -> bool {
   if (!NeedsLocks()) {
     return true;
   }
@@ -114,6 +114,10 @@ auto BTree::TryLockRead(const OptimisticGuard<BTreeNode> &node, std::span<u8> ke
   if (!found) {
     TM::active_txn.InlineLockManager()->LockAbsentKey(metadata_slotid_, key);
     return true;
+  }
+
+  if (HasLockConflict(node, key, pos, false)) {
+    return false;
   }
 
   SharedGuard<BTreeNode> node_latched(node);
@@ -134,6 +138,11 @@ auto BTree::IsLockedByOther(OptimisticGuard<BTreeNode> &node, leng_t pos) -> boo
 
   SharedGuard<BTreeNode> node_latched(node);
   return TM::active_txn.InlineLockManager()->IsLockedByOther(metadata_slotid_, node_latched, pos);
+}
+
+auto BTree::HasLockConflict(OptimisticGuard<BTreeNode> &node, std::span<u8> key, leng_t pos, bool exclusive) -> bool {
+  return NeedsLocks() && TM::active_txn.InlineLockManager()->HasConflict(
+                           metadata_slotid_, key, node->GetTupleHeader(pos).key_lock, exclusive);
 }
 
 void BTree::LockLeaf(pageid_t leaf_id) {
@@ -403,6 +412,10 @@ auto BTree::UpdateLeafEntry(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<
     return OpResult::NEED_SPLIT;
   }
 
+  if (HasLockConflict(node, key, slot_id, true)) {
+    return OpResult::ABORT_TX;
+  }
+
   // only lock leaf
   ExclusiveGuard<BTreeNode> node_locked(std::move(node));
   parent.ValidateOrRestart();
@@ -534,6 +547,10 @@ auto BTree::Remove(std::span<u8> key) -> OpResult {
         return TryLockRead(node, key, slot_id, found) ? OpResult::NOT_FOUND : OpResult::ABORT_TX;
       }
 
+      if (HasLockConflict(node, key, slot_id, true)) {
+        return OpResult::ABORT_TX;
+      }
+
       ExclusiveGuard<BTreeNode> node_locked(std::move(node));
 
       if (!TryLockExclusive(node_locked, slot_id)) {
@@ -658,6 +675,10 @@ auto BTree::UpdateInPlace(std::span<u8> key, const ModifyPayloadFunc &func, Fixe
       auto pos = node->LowerBound(key, found, cmp_lambda_);
       if (!found || node->GetTupleHeader(pos).is_deleted) {
         return TryLockRead(node, key, pos, found) ? OpResult::NOT_FOUND : OpResult::ABORT_TX;
+      }
+
+      if (HasLockConflict(node, key, pos, true)) {
+        return OpResult::ABORT_TX;
       }
 
       /* Alternative WAL cycle - automatically append WAL entry when the scope ends */

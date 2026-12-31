@@ -15,6 +15,7 @@ class InlineLock {
   void Unlock(Mode &held);
 
   auto IsExclusive() const -> bool;
+  auto HasConflict(Mode held, bool exclusive) const -> bool;
 
  private:
   static constexpr u8 MAX_READERS = 254;
@@ -71,6 +72,15 @@ inline void InlineLock::Unlock(Mode &held) {
 
 inline auto InlineLock::IsExclusive() const -> bool {
   return state_ == EXCLUSIVE;
+}
+
+inline auto InlineLock::HasConflict(Mode held, bool exclusive) const -> bool {
+  if (held == Mode::EXCLUSIVE) {
+    return false;
+  }
+
+  const u8 own_readers = (held == Mode::SHARED) ? 1 : 0;
+  return exclusive ? state_ != own_readers : IsExclusive();
 }
 
 }  // namespace leanstore::transaction::svcc

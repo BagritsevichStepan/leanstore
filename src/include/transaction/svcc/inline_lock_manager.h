@@ -46,6 +46,7 @@ class InlineLockManager {
   auto TryLockShared(leng_t tree_id, Leaf &leaf, leng_t pos) -> bool;
   auto TryLockExclusive(leng_t tree_id, Leaf &leaf, leng_t pos) -> bool;
   auto IsLockedByOther(leng_t tree_id, Leaf &leaf, leng_t pos) -> bool;
+  auto HasConflict(leng_t tree_id, std::span<const u8> key, const InlineLock &key_lock, bool exclusive) -> bool;
 
   void LockAbsentKey(leng_t tree_id, std::span<const u8> key);
   auto CanInsert(leng_t tree_id, Leaf &leaf, std::span<const u8> key) -> bool;
