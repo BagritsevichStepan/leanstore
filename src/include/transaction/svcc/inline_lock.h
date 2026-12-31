@@ -14,7 +14,7 @@ class InlineLock {
   auto TryLockExclusive(Mode &held) -> bool;
   void Unlock(Mode &held);
 
-  auto IsFree() const -> bool;
+  auto IsExclusive() const -> bool;
 
  private:
   static constexpr u8 MAX_READERS = 254;
@@ -69,8 +69,8 @@ inline void InlineLock::Unlock(Mode &held) {
   held = Mode::NONE;
 }
 
-inline auto InlineLock::IsFree() const -> bool {
-  return state_ == 0;
+inline auto InlineLock::IsExclusive() const -> bool {
+  return state_ == EXCLUSIVE;
 }
 
 }  // namespace leanstore::transaction::svcc

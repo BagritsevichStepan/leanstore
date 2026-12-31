@@ -85,12 +85,6 @@ auto BTreeNodeImpl<NodeHeader>::CommonPrefix(leng_t lhs_slot, leng_t rhs_slot) -
 }
 
 template <class NodeHeader>
-auto BTreeNodeImpl<NodeHeader>::GetFullSeparator(leng_t slot) -> SeparatorInfo {
-  assert(slot < header.count);
-  return SeparatorInfo{static_cast<leng_t>(header.prefix_len + slots[slot].key_length), slot, false};
-}
-
-template <class NodeHeader>
 void BTreeNodeImpl<NodeHeader>::GetSeparatorKey(u8 *out_separator_key, const SeparatorInfo &info) {
   std::memcpy(out_separator_key, GetPrefix(), header.prefix_len);
   std::memcpy(out_separator_key + header.prefix_len, GetKey(info.slot + static_cast<u8>(info.is_truncated)),
@@ -98,32 +92,14 @@ void BTreeNodeImpl<NodeHeader>::GetSeparatorKey(u8 *out_separator_key, const Sep
 }
 
 template <class NodeHeader>
-auto BTreeNodeImpl<NodeHeader>::GetFullKeyOrUpperFenceLength(leng_t pos) -> u32 {
-  if (pos >= header.count) {
-    return header.upper_fence.len;
-  }
+auto BTreeNodeImpl<NodeHeader>::GetFullKeyLength(leng_t pos) -> u32 {
   return static_cast<u32>(header.prefix_len) + slots[pos].key_length;
 }
 
 template <class NodeHeader>
-void BTreeNodeImpl<NodeHeader>::GetFullKeyOrUpperFence(leng_t pos, u32 key_len, u8 *out_key) {
-  if (pos >= header.count) {
-    const auto upper_fence = GetUpperFence();
-    if (upper_fence.size() == key_len) {
-      std::memcpy(out_key, upper_fence.data(), key_len);
-    }
-    return;
-  }
-
-  const leng_t prefix_len = header.prefix_len;
-  const leng_t suffix_len = slots[pos].key_length;
-
-  if (static_cast<u32>(prefix_len) + suffix_len != key_len) {
-    return;
-  }
-
-  std::memcpy(out_key, GetPrefix(), prefix_len);
-  std::memcpy(out_key + prefix_len, GetKey(pos), suffix_len);
+void BTreeNodeImpl<NodeHeader>::GetFullKey(leng_t pos, u8 *out_key) {
+  std::memcpy(out_key, GetPrefix(), header.prefix_len);
+  std::memcpy(out_key + header.prefix_len, GetKey(pos), slots[pos].key_length);
 }
 
 template <class NodeHeader>
@@ -141,23 +117,6 @@ auto BTreeNodeImpl<NodeHeader>::IsKeyEqual(leng_t pos, std::span<const u8> key) 
 
   return std::memcmp(key.data() + prefix_len, GetKey(pos), suffix_len) == 0 &&
          std::memcmp(key.data(), GetPrefix(), prefix_len) == 0;
-}
-
-template <class NodeHeader>
-auto BTreeNodeImpl<NodeHeader>::IsKeyEqualToUpperFence(leng_t pos) -> bool {
-  if (pos >= header.count) {
-    return false;
-  }
-
-  const leng_t prefix_len = header.prefix_len;
-  const leng_t suffix_len = slots[pos].key_length;
-  const auto upper_fence = GetUpperFence();
-
-  if (upper_fence.size() != static_cast<u32>(prefix_len) + suffix_len) {
-    return false;
-  }
-
-  return std::memcmp(upper_fence.data() + prefix_len, GetKey(pos), suffix_len) == 0;
 }
 
 // -------------------------------------------------------------------------------------
@@ -241,7 +200,6 @@ void BTreeNodeImpl<NodeHeader>::Compactify(const ComparisonLambda &cmp) {
   tmp.SetFences(GetLowerFence(), GetUpperFence(), cmp);
   CopyKeyValueRange(&tmp, 0, 0, header.count);
   tmp.header.right_most_child = header.right_most_child;
-  tmp.header.tail_range_lock = header.tail_range_lock;
   // Clone tmp back into this, and then generate hint again
   CopyNodeContent(this, &tmp);
   MakeHint();
@@ -594,7 +552,6 @@ void BTreeNodeImpl<NodeHeader>::SplitNode(BTreeNodeImpl<NodeHeader> *parent, BTr
     if (node_right != nullptr) {
       CopyKeyValueRange(node_right, 0, node_left->header.count, header.count - node_left->header.count);
       node_right->header.next_leaf_node = header.next_leaf_node;
-      node_right->header.tail_range_lock = header.tail_range_lock;
     }
   } else {
     // in inner node split, moves the separator key move to parent node
@@ -638,7 +595,6 @@ auto BTreeNodeImpl<NodeHeader>::MergeNodes(leng_t left_slot_id, BTreeNodeImpl<No
     right->CopyKeyValueRange(&tmp, header.count, 0, right->header.count);
     // update metadata for new node
     tmp.header.next_leaf_node = right->header.next_leaf_node;
-    tmp.header.tail_range_lock = right->header.tail_range_lock;
   } else {
     assert((right->IsInner()) && (parent->IsInner()));
     // calculate the upper bound on space used of the new node

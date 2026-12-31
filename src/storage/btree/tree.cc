@@ -15,9 +15,8 @@ using leanstore::sync::DeferLog;
 using leanstore::sync::ExclusiveGuard;
 using leanstore::sync::OptimisticGuard;
 using leanstore::sync::SharedGuard;
-using leanstore::transaction::svcc::HeldLocks;
+using leanstore::transaction::svcc::HeldLock;
 using leanstore::transaction::svcc::InlineLock;
-using leanstore::transaction::svcc::LockTarget;
 
 namespace leanstore::storage {
 
@@ -102,92 +101,82 @@ auto BTree::FindLeafOptimistic(std::span<u8> key) -> OptimisticGuard<BTreeNode> 
   return node;
 }
 
-auto BTree::FindRightMostLeaf() -> OptimisticGuard<BTreeNode> {
-  OptimisticGuard<MetadataPage> meta(buffer_, METADATA_PAGE_ID);
-  OptimisticGuard<BTreeNode> node(buffer_, meta->GetRoot(metadata_slotid_), meta);
-
-  while (node->IsInner()) {
-    node = OptimisticGuard<BTreeNode>(buffer_, node->header.right_most_child, node);
-  }
-  return node;
-}
-
 auto BTree::NeedsLocks() const -> bool {
   return TM::active_txn.iso_level > transaction::IsolationLevel::READ_UNCOMMITTED;
 }
 
-auto BTree::TryLockShared(const OptimisticGuard<BTreeNode> &node, leng_t pos, LockTarget target) -> bool {
+/* An absent key is only locked once the caller has validated the leaf, which the destructor of its guard does */
+auto BTree::TryLockRead(const OptimisticGuard<BTreeNode> &node, std::span<u8> key, leng_t pos, bool found) -> bool {
   if (!NeedsLocks()) {
     return true;
   }
 
+  if (!found) {
+    TM::active_txn.InlineLockManager()->LockAbsentKey(metadata_slotid_, key);
+    return true;
+  }
+
   SharedGuard<BTreeNode> node_latched(node);
-  const bool is_locked =
-    TM::active_txn.InlineLockManager()->TryLockShared(metadata_slotid_, node_latched, pos, target);
+  const bool is_locked = TM::active_txn.InlineLockManager()->TryLockShared(metadata_slotid_, node_latched, pos);
   buffer_->MarkModified(node_latched.PageID());
 
   return is_locked;
 }
 
-auto BTree::TryLockExclusive(ExclusiveGuard<BTreeNode> &node, leng_t pos, LockTarget target) -> bool {
-  return !NeedsLocks() ||
-         TM::active_txn.InlineLockManager()->TryLockExclusive(metadata_slotid_, node, pos, target);
+auto BTree::TryLockExclusive(ExclusiveGuard<BTreeNode> &node, leng_t pos) -> bool {
+  return !NeedsLocks() || TM::active_txn.InlineLockManager()->TryLockExclusive(metadata_slotid_, node, pos);
 }
 
-auto BTree::TryLockRead(const OptimisticGuard<BTreeNode> &node, leng_t pos, bool found) -> bool {
-  return TryLockShared(node, pos, found ? LockTarget::KEY : LockTarget::RANGE);
-}
-
-auto BTree::LockScanTail(OptimisticGuard<BTreeNode> &node, leng_t pos) -> bool {
-  if (pos > 0 && node->IsKeyEqualToUpperFence(pos - 1)) {
-    return true;
+auto BTree::IsLockedByOther(OptimisticGuard<BTreeNode> &node, leng_t pos) -> bool {
+  if (!NeedsLocks() || !node->GetTupleHeader(pos).key_lock.IsExclusive()) {
+    return false;
   }
 
-  return TryLockShared(node, pos, LockTarget::RANGE);
+  SharedGuard<BTreeNode> node_latched(node);
+  return TM::active_txn.InlineLockManager()->IsLockedByOther(metadata_slotid_, node_latched, pos);
 }
 
-void BTree::ReleaseLocks(std::span<u8> key, HeldLocks &held_locks) {
+void BTree::LockLeaf(pageid_t leaf_id) {
+  if (NeedsLocks()) {
+    TM::active_txn.InlineLockManager()->LockLeaf(leaf_id);
+  }
+}
+
+auto BTree::IsLeafLockedByOther(pageid_t leaf_id) -> bool {
+  return NeedsLocks() && TM::active_txn.InlineLockManager()->IsLeafLockedByOther(leaf_id);
+}
+
+void BTree::ReleaseLock(std::span<u8> key, HeldLock &held_lock) {
   {
-    SharedGuard<BTreeNode> leaf(buffer_, held_locks.page_hint);
-    ReleaseLocksInLeaf(leaf, key, held_locks);
+    SharedGuard<BTreeNode> leaf(buffer_, held_lock.page_hint);
+    ReleaseLockInLeaf(leaf, key, held_lock);
   }
 
-  if (held_locks.IsEmpty()) {
-    return;
-  }
-
-  while (true) {
+  while (held_lock.mode != InlineLock::Mode::NONE) {
     try {
-      SharedGuard<BTreeNode> leaf(key.empty() ? FindRightMostLeaf() : FindLeafOptimistic(key));
-      ReleaseLocksInLeaf(leaf, key, held_locks);
-      return;
+      SharedGuard<BTreeNode> leaf(FindLeafOptimistic(key));
+      ReleaseLockInLeaf(leaf, key, held_lock);
     } catch (const sync::RestartException &) {}
   }
 }
 
-void BTree::ReleaseLocksInLeaf(SharedGuard<BTreeNode> &leaf, std::span<u8> key, HeldLocks &held_locks) {
-  if (std::ranges::equal(leaf->GetUpperFence(), key)) {
-    leaf->header.tail_range_lock.Unlock(held_locks.tail_range);
+void BTree::ReleaseLockInLeaf(SharedGuard<BTreeNode> &leaf, std::span<u8> key, HeldLock &held_lock) {
+  bool found = leaf->IsKeyEqual(held_lock.slot_hint, key);
+  const leng_t pos = found ? held_lock.slot_hint : leaf->LowerBound(key, found, cmp_lambda_);
+  if (!found) {
+    return;
   }
 
-  bool found = leaf->IsKeyEqual(held_locks.slot_hint, key);
-  const leng_t pos = found ? held_locks.slot_hint : leaf->LowerBound(key, found, cmp_lambda_);
-  const bool is_deleted =
-    found && held_locks.key == InlineLock::Mode::EXCLUSIVE && leaf->GetTupleHeader(pos).is_deleted;
-
-  if (found && !is_deleted) {
-    auto &tuple_header = leaf->GetTupleHeader(pos);
-    tuple_header.key_lock.Unlock(held_locks.key);
-    tuple_header.range_lock.Unlock(held_locks.range);
+  auto &tuple_header = leaf->GetTupleHeader(pos);
+  if (!tuple_header.is_deleted) {
+    tuple_header.key_lock.Unlock(held_lock.mode);
+    buffer_->MarkModified(leaf.PageID());
+    return;
   }
 
-  buffer_->MarkModified(leaf.PageID());
   leaf.Unlock();
-
-  if (is_deleted) {
-    EraseRecord(key);
-    held_locks.ForgetRecord();
-  }
+  EraseRecord(key);
+  held_lock.mode = InlineLock::Mode::NONE;
 }
 
 void BTree::TrySplit(ExclusiveGuard<BTreeNode> &&parent, ExclusiveGuard<BTreeNode> &&node) {
@@ -213,10 +202,6 @@ void BTree::TrySplit(ExclusiveGuard<BTreeNode> &&parent, ExclusiveGuard<BTreeNod
   assert(parent->IsInner());
   auto sep_info = node->FindSeparator(cmp_lambda_);
 
-  if (!node_is_inner && sep_info.is_truncated && !node->GetTupleHeader(sep_info.slot + 1).range_lock.IsFree()) {
-    sep_info = node->GetFullSeparator(sep_info.slot);
-  }
-
   u8 sep_key[sep_info.len];
   node->GetSeparatorKey(sep_key, sep_info);
 
@@ -229,6 +214,9 @@ void BTree::TrySplit(ExclusiveGuard<BTreeNode> &&parent, ExclusiveGuard<BTreeNod
     node->SplitNode(parent.Ptr(), new_child.Ptr(), node.PageID(), new_child.PageID(), sep_info.slot,
                     {sep_key, sep_info.len}, cmp_lambda_);
     assert(node->IsInner() == new_child->IsInner());
+    if (!node_is_inner && NeedsLocks()) {
+      TM::active_txn.InlineLockManager()->CopyLeafLock(node.PageID(), new_child.PageID());
+    }
     // -------------------------------------------------------------------------------------
     if (FLAGS_wal_enable) {
       // WAL new node
@@ -291,7 +279,8 @@ void BTree::EnsureSpaceForSplit(BTreeNode *to_split, std::span<u8> key) {
 /** Try merging `left` into `right` node */
 void BTree::TryMerge(ExclusiveGuard<BTreeNode> &&parent, ExclusiveGuard<BTreeNode> &&left,
                      ExclusiveGuard<BTreeNode> &&right, leng_t left_pos) {
-  if (!left->header.tail_range_lock.IsFree()) {
+  if (buffer_->BufferFramePage(left.PageID()).leaf_readers != 0 ||
+      buffer_->BufferFramePage(right.PageID()).leaf_readers != 0) {
     return;
   }
 
@@ -372,7 +361,7 @@ auto BTree::InsertIntoLeaf(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<B
   bool found;
   const leng_t pos = node->LowerBound(key, found, cmp_lambda_);
   if (found) {
-    if (!TryLockRead(node, pos, found)) {
+    if (!TryLockRead(node, key, pos, found)) {
       return OpResult::ABORT_TX;
     }
 
@@ -389,7 +378,7 @@ auto BTree::InsertIntoLeaf(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<B
     ExclusiveGuard<BTreeNode> node_locked(std::move(node));
     parent.ValidateOrRestart();
 
-    if (!TryLockExclusive(node_locked, pos, LockTarget::RANGE)) {
+    if (NeedsLocks() && !TM::active_txn.InlineLockManager()->CanInsert(metadata_slotid_, node_locked, key)) {
       return OpResult::ABORT_TX;
     }
 
@@ -418,7 +407,7 @@ auto BTree::UpdateLeafEntry(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<
   ExclusiveGuard<BTreeNode> node_locked(std::move(node));
   parent.ValidateOrRestart();
 
-  if (!TryLockExclusive(node_locked, slot_id, LockTarget::KEY)) {
+  if (!TryLockExclusive(node_locked, slot_id)) {
     return OpResult::ABORT_TX;
   }
 
@@ -449,7 +438,7 @@ auto BTree::LookUp(std::span<u8> key, const AccessPayloadFunc &read_cb) -> OpRes
 
       bool found;
       leng_t pos = node->LowerBound(key, found, cmp_lambda_);
-      if (!TryLockRead(node, pos, found)) {
+      if (!TryLockRead(node, key, pos, found)) {
         return OpResult::ABORT_TX;
       }
 
@@ -479,6 +468,10 @@ auto BTree::Insert(std::span<u8> key, std::span<const u8> payload) -> OpResult {
       // The leaf node doesn't have enough space, we have to split it
       ExclusiveGuard<BTreeNode> parent_locked(std::move(parent));
       ExclusiveGuard<BTreeNode> node_locked(std::move(node));
+      if (IsLeafLockedByOther(node_locked.PageID())) {
+        return OpResult::ABORT_TX;
+      }
+
       TrySplit(std::move(parent_locked), std::move(node_locked));
 
       // We haven't run the insertion yet, so we run the loop again to insert the record
@@ -509,8 +502,16 @@ auto BTree::Upsert(std::span<u8> key, std::span<const u8> payload) -> OpResult {
       }
 
       // The leaf node doesn't have enough space, we have to split it
+      while (IsLeafLockedByOther(node.PageID())) {
+        AsmYield();
+      }
+
       ExclusiveGuard<BTreeNode> parent_locked(std::move(parent));
       ExclusiveGuard<BTreeNode> node_locked(std::move(node));
+      if (IsLeafLockedByOther(node_locked.PageID())) {
+        continue;
+      }
+
       TrySplit(std::move(parent_locked), std::move(node_locked));
 
       // We haven't run the insertion yet, so we run the loop again to insert the record
@@ -530,13 +531,12 @@ auto BTree::Remove(std::span<u8> key) -> OpResult {
       bool found;
       const leng_t slot_id = node->LowerBound(key, found, cmp_lambda_);
       if (!found || node->GetTupleHeader(slot_id).is_deleted) {
-        return TryLockRead(node, slot_id, found) ? OpResult::NOT_FOUND : OpResult::ABORT_TX;
+        return TryLockRead(node, key, slot_id, found) ? OpResult::NOT_FOUND : OpResult::ABORT_TX;
       }
 
       ExclusiveGuard<BTreeNode> node_locked(std::move(node));
 
-      if (!TryLockExclusive(node_locked, slot_id, LockTarget::KEY_AND_RANGE) ||
-          !TryLockExclusive(node_locked, slot_id + 1, LockTarget::RANGE)) {
+      if (!TryLockExclusive(node_locked, slot_id)) {
         return OpResult::ABORT_TX;
       }
 
@@ -629,7 +629,7 @@ auto BTree::Update(std::span<u8> key, std::span<const u8> payload, const AccessP
       bool found;
       auto slot_id = node->LowerBound(key, found, cmp_lambda_);
       if (!found || node->GetTupleHeader(slot_id).is_deleted) {
-        return TryLockRead(node, slot_id, found) ? OpResult::NOT_FOUND : OpResult::ABORT_TX;
+        return TryLockRead(node, key, slot_id, found) ? OpResult::NOT_FOUND : OpResult::ABORT_TX;
       }
 
       // Try update
@@ -639,6 +639,10 @@ auto BTree::Update(std::span<u8> key, std::span<const u8> payload, const AccessP
       // The leaf node doesn't have enough space, we have to split it
       ExclusiveGuard<BTreeNode> parent_locked(std::move(parent));
       ExclusiveGuard<BTreeNode> node_locked(std::move(node));
+      if (IsLeafLockedByOther(node_locked.PageID())) {
+        return OpResult::ABORT_TX;
+      }
+
       TrySplit(std::move(parent_locked), std::move(node_locked));
 
       // We haven't run the insertion yet, so we run the loop again to insert the record
@@ -653,7 +657,7 @@ auto BTree::UpdateInPlace(std::span<u8> key, const ModifyPayloadFunc &func, Fixe
       bool found;
       auto pos = node->LowerBound(key, found, cmp_lambda_);
       if (!found || node->GetTupleHeader(pos).is_deleted) {
-        return TryLockRead(node, pos, found) ? OpResult::NOT_FOUND : OpResult::ABORT_TX;
+        return TryLockRead(node, key, pos, found) ? OpResult::NOT_FOUND : OpResult::ABORT_TX;
       }
 
       /* Alternative WAL cycle - automatically append WAL entry when the scope ends */
@@ -661,7 +665,7 @@ auto BTree::UpdateInPlace(std::span<u8> key, const ModifyPayloadFunc &func, Fixe
       {
         ExclusiveGuard<BTreeNode> node_locked(std::move(node));
 
-        if (!TryLockExclusive(node_locked, pos, LockTarget::KEY)) {
+        if (!TryLockExclusive(node_locked, pos)) {
           return OpResult::ABORT_TX;
         }
 
@@ -688,7 +692,7 @@ auto BTree::UpdateInPlace(std::span<u8> key, const ModifyPayloadFunc &func, Fixe
 }
 
 auto BTree::AccessRecord(OptimisticGuard<BTreeNode> &node, u64 pos, const AccessRecordFunc &fn) -> OpResult {
-  if (!TryLockShared(node, pos, LockTarget::KEY_AND_RANGE)) {
+  if (IsLockedByOther(node, pos)) {
     return OpResult::ABORT_TX;
   }
 
@@ -722,6 +726,8 @@ auto BTree::ScanAscending(std::span<u8> key, const AccessRecordFunc &fn) -> OpRe
   while (true) {
     try {
       auto node = FindLeafOptimistic(key);
+      LockLeaf(node.PageID());
+
       bool unused;
       auto pos = node->LowerBound(key, unused, cmp_lambda_);
       while (true) {
@@ -731,10 +737,6 @@ auto BTree::ScanAscending(std::span<u8> key, const AccessRecordFunc &fn) -> OpRe
           if (op_ret == OpResult::STOP_SCAN) { return OpResult::OK; }
           pos++;
         } else {
-          if (!LockScanTail(node, pos)) {
-            return OpResult::ABORT_TX;
-          }
-
           // The next leaf is found by a descent, not by next_leaf_node: a merge doesn't update the left neighbor
           // of the leaf merged away, which then still points to that dead leaf
           if (node->header.upper_fence.len == 0) {
@@ -754,6 +756,7 @@ auto BTree::ScanAscending(std::span<u8> key, const AccessRecordFunc &fn) -> OpRe
           node.ValidateOrRestart(false);
 
           node = FindLeafOptimistic(next_key);
+          LockLeaf(node.PageID());
           pos = node->LowerBound(next_key, unused, cmp_lambda_);
         }
       }
@@ -765,16 +768,14 @@ auto BTree::ScanDescending(std::span<u8> key, const AccessRecordFunc &fn) -> OpR
   while (true) {
     try {
       auto node = FindLeafOptimistic(key);
+      LockLeaf(node.PageID());
+
       bool found;
       int pos = static_cast<int>(node->LowerBound(key, found, cmp_lambda_));
       // LowerBound search always return the first position whose key >= the search key
       // hence, if LowerBound doesn't give an exact match, the found key will > search key as we scan desc,
       // any key > search key should be overlooked, i.e. start from pos - 1
       if (!found) {
-        if (!TryLockRead(node, static_cast<leng_t>(pos), found)) {
-          return OpResult::ABORT_TX;
-        }
-
         pos--;
       }
       while (true) {
@@ -799,11 +800,7 @@ auto BTree::ScanDescending(std::span<u8> key, const AccessRecordFunc &fn) -> OpR
         node.ValidateOrRestart(false);
 
         node = FindLeafOptimistic(prev_key);
-
-        if (!LockScanTail(node, node->header.count)) {
-          return OpResult::ABORT_TX;
-        }
-
+        LockLeaf(node.PageID());
         pos  = node->header.count - 1;
       }
     } catch (const sync::RestartException &) {}

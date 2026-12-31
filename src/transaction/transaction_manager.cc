@@ -21,7 +21,7 @@ thread_local timestamp_t TransactionManager::previous_completed_time = 0;
 TransactionManager::TransactionManager(buffer::BufferManager *buffer_manager, LogManager *log_manager)
     : buffer_(buffer_manager),
       log_manager_(log_manager),
-      inline_lock_manager_(std::make_unique<svcc::InlineLockManager>()) {}
+      inline_lock_manager_(std::make_unique<svcc::InlineLockManager>(buffer_manager)) {}
 
 auto TransactionManager::ParseIsolationLevel(const std::string &str) -> IsolationLevel {
   if (str == "ser") { return IsolationLevel::SERIALIZABLE; }

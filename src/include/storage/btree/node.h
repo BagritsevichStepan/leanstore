@@ -86,11 +86,10 @@ struct PageSlot {
 
 struct TupleHeader {
   transaction::svcc::InlineLock key_lock;
-  transaction::svcc::InlineLock range_lock;
   bool is_deleted = false;
 };
 
-static_assert(sizeof(TupleHeader) == 3);
+static_assert(sizeof(TupleHeader) == 2);
 
 // -------------------------------------------------------------------------------------
 struct BTreeNodeHeader {
@@ -108,7 +107,6 @@ struct BTreeNodeHeader {
   FenceKeySlot upper_fence = {0, 0};  // inclusive
 
   bool is_leaf;
-  transaction::svcc::InlineLock tail_range_lock;
   leng_t count       = 0;
   leng_t space_used  = 0;                               // space used to store all key + payload
   leng_t data_offset = static_cast<leng_t>(PAGE_SIZE);  // where we start moving payload to
@@ -179,10 +177,9 @@ class alignas(PAGE_SIZE) BTreeNodeImpl : public PageHeader {
   auto GetPayload(leng_t slot_id) -> std::span<u8>;
   auto GetChild(leng_t slot_id) -> pageid_t;
   void GetSeparatorKey(u8 *out_separator_key, const SeparatorInfo &info);
-  auto GetFullKeyOrUpperFenceLength(leng_t pos) -> u32;
-  void GetFullKeyOrUpperFence(leng_t pos, u32 key_len, u8 *out_key);
+  auto GetFullKeyLength(leng_t pos) -> u32;
+  void GetFullKey(leng_t pos, u8 *out_key);
   auto IsKeyEqual(leng_t pos, std::span<const u8> key) -> bool;
-  auto IsKeyEqualToUpperFence(leng_t pos) -> bool;
 
   // Hint utilities
   void MakeHint();
@@ -207,7 +204,6 @@ class alignas(PAGE_SIZE) BTreeNodeImpl : public PageHeader {
 
   // Split/Merge utilities
   auto FindSeparator(const ComparisonLambda &cmp) -> SeparatorInfo;
-  auto GetFullSeparator(leng_t slot) -> SeparatorInfo;
   void InsertSeparator(std::span<u8> separator, pageid_t left_pid, pageid_t right_pid, const ComparisonLambda &cmp);
   void SplitNode(BTreeNodeImpl *parent, BTreeNodeImpl *node_right, pageid_t left_pid, pageid_t right_pid,
                  leng_t separator_slot, std::span<u8> sep_key, const ComparisonLambda &cmp);
