@@ -131,6 +131,25 @@ auto BTree::TryLockExclusive(ExclusiveGuard<BTreeNode> &node, leng_t pos) -> boo
   return !NeedsLocks() || TM::active_txn.InlineLockManager()->TryLockExclusive(metadata_slotid_, node, pos);
 }
 
+auto BTree::TryLockExclusiveEarly(OptimisticGuard<BTreeNode> &node, std::span<u8> key, leng_t pos) -> bool {
+  if (HasLockConflict(node, key, pos, true)) {
+    return false;
+  }
+
+  const u64 page_state = buffer_->GetPageState(node.PageID()).StateAndVersion().load();
+  const u64 readers = sync::PageState::LockState(page_state);
+  const bool has_readers = readers > sync::PageState::UNLOCKED && readers <= sync::PageState::MAX_SHARED;
+  if (!NeedsLocks() || !has_readers) {
+    return true;
+  }
+
+  SharedGuard<BTreeNode> node_latched(node);
+  const bool is_locked = TM::active_txn.InlineLockManager()->TryLockExclusive(metadata_slotid_, node_latched, pos);
+  buffer_->MarkModified(node_latched.PageID());
+
+  return is_locked;
+}
+
 auto BTree::IsLockedByOther(OptimisticGuard<BTreeNode> &node, leng_t pos) -> bool {
   if (!NeedsLocks() || !node->GetTupleHeader(pos).key_lock.IsExclusive()) {
     return false;
@@ -381,20 +400,27 @@ auto BTree::InsertIntoLeaf(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<B
     return OpResult::DUPLICATE;
   }
 
+  auto *lock_manager = TM::active_txn.InlineLockManager();
+  const bool needs_locks = NeedsLocks();
+  const u32 absent_key_index = needs_locks ? lock_manager->GetAbsentKeyIndex(metadata_slotid_, key) : 0;
+  if (needs_locks && !lock_manager->CanInsert(node.PageID(), absent_key_index)) {
+    return OpResult::ABORT_TX;
+  }
+
   /* Leaf node has enough space -> only latch leaf node */
   auto defer_log = DeferLog<BTreeNode>(); /* Alternative WAL cycle - automatically append log when the scope ends */
   {
     ExclusiveGuard<BTreeNode> node_locked(std::move(node));
     parent.ValidateOrRestart();
 
-    if (NeedsLocks() && !TM::active_txn.InlineLockManager()->CanInsert(metadata_slotid_, node_locked, key)) {
+    if (needs_locks && !lock_manager->CanInsert(node_locked.PageID(), absent_key_index)) {
       return OpResult::ABORT_TX;
     }
 
     node_locked->InsertKeyValue(key, payload, cmp_lambda_);
 
-    if (NeedsLocks()) {
-      TM::active_txn.InlineLockManager()->LockInserted(metadata_slotid_, node_locked, pos);
+    if (needs_locks) {
+      lock_manager->LockInserted(metadata_slotid_, node_locked, pos);
     }
 
     if (FLAGS_wal_enable) { defer_log.Construct<WALInsert>(node_locked, key, payload); }
@@ -412,7 +438,7 @@ auto BTree::UpdateLeafEntry(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<
     return OpResult::NEED_SPLIT;
   }
 
-  if (HasLockConflict(node, key, slot_id, true)) {
+  if (!TryLockExclusiveEarly(node, key, slot_id)) {
     return OpResult::ABORT_TX;
   }
 
@@ -547,7 +573,7 @@ auto BTree::Remove(std::span<u8> key) -> OpResult {
         return TryLockRead(node, key, slot_id, found) ? OpResult::NOT_FOUND : OpResult::ABORT_TX;
       }
 
-      if (HasLockConflict(node, key, slot_id, true)) {
+      if (!TryLockExclusiveEarly(node, key, slot_id)) {
         return OpResult::ABORT_TX;
       }
 
@@ -677,7 +703,7 @@ auto BTree::UpdateInPlace(std::span<u8> key, const ModifyPayloadFunc &func, Fixe
         return TryLockRead(node, key, pos, found) ? OpResult::NOT_FOUND : OpResult::ABORT_TX;
       }
 
-      if (HasLockConflict(node, key, pos, true)) {
+      if (!TryLockExclusiveEarly(node, key, pos)) {
         return OpResult::ABORT_TX;
       }
 

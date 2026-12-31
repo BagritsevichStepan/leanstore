@@ -48,12 +48,11 @@ inline auto InlineLock::TryLockExclusive(Mode &held) -> bool {
     return true;
   }
 
-  const u8 own_readers = (held == Mode::SHARED) ? 1 : 0;
-  if (state_ != own_readers) {
+  u8 own_readers = (held == Mode::SHARED) ? 1 : 0;
+  if (!std::atomic_ref<u8>(state_).compare_exchange_strong(own_readers, EXCLUSIVE)) {
     return false;
   }
 
-  state_ = EXCLUSIVE;
   held = Mode::EXCLUSIVE;
   return true;
 }

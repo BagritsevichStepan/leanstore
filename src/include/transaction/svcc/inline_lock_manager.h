@@ -48,8 +48,9 @@ class InlineLockManager {
   auto IsLockedByOther(leng_t tree_id, Leaf &leaf, leng_t pos) -> bool;
   auto HasConflict(leng_t tree_id, std::span<const u8> key, const InlineLock &key_lock, bool exclusive) -> bool;
 
+  static auto GetAbsentKeyIndex(leng_t tree_id, std::span<const u8> key) -> u32;
   void LockAbsentKey(leng_t tree_id, std::span<const u8> key);
-  auto CanInsert(leng_t tree_id, Leaf &leaf, std::span<const u8> key) -> bool;
+  auto CanInsert(pageid_t leaf_id, u32 absent_key_index) -> bool;
   void LockInserted(leng_t tree_id, Leaf &leaf, leng_t pos);
 
   void LockLeaf(pageid_t leaf_id);
@@ -77,8 +78,6 @@ class InlineLockManager {
   auto GetWorkerLocalState() -> WorkerLocalState &;
   auto GetHeldLock(leng_t tree_id, Leaf &leaf, leng_t pos) -> HeldLock &;
   void ReleaseLeavesAndAbsentKeys();
-
-  static auto GetAbsentKeyIndex(leng_t tree_id, std::span<const u8> key) -> u32;
 
   buffer::BufferManager *buffer_;
   std::array<WorkerLocalState, MAX_NUMBER_OF_WORKER> local_states_;

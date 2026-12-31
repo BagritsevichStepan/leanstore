@@ -48,11 +48,12 @@ auto InlineLockManager::TryLockShared(leng_t tree_id, Leaf &leaf, leng_t pos) ->
 auto InlineLockManager::TryLockExclusive(leng_t tree_id, Leaf &leaf, leng_t pos) -> bool {
   auto &held_lock = GetHeldLock(tree_id, leaf, pos);
 
-  if (held_lock.mode == InlineLock::Mode::EXCLUSIVE) {
+  if (held_lock.has_undo) {
     return true;
   }
 
-  if (IsLeafLockedByOther(leaf.PageID()) || !leaf->GetTupleHeader(pos).key_lock.TryLockExclusive(held_lock.mode)) {
+  /* The key is locked first: a scan that locks the leaf after the check below sees the lock of the key */
+  if (!leaf->GetTupleHeader(pos).key_lock.TryLockExclusive(held_lock.mode) || IsLeafLockedByOther(leaf.PageID())) {
     return false;
   }
 
@@ -94,14 +95,13 @@ void InlineLockManager::LockAbsentKey(leng_t tree_id, std::span<const u8> key) {
   }
 }
 
-auto InlineLockManager::CanInsert(leng_t tree_id, Leaf &leaf, std::span<const u8> key) -> bool {
-  if (IsLeafLockedByOther(leaf.PageID())) {
+auto InlineLockManager::CanInsert(pageid_t leaf_id, u32 absent_key_index) -> bool {
+  if (IsLeafLockedByOther(leaf_id)) {
     return false;
   }
 
-  const u32 index = GetAbsentKeyIndex(tree_id, key);
-  const u8 readers = absent_key_readers_[index].load();
-  return readers == 0 || (readers == 1 && GetWorkerLocalState().held_absent_keys.contains(index));
+  const u8 readers = absent_key_readers_[absent_key_index].load();
+  return readers == 0 || (readers == 1 && GetWorkerLocalState().held_absent_keys.contains(absent_key_index));
 }
 
 void InlineLockManager::LockInserted(leng_t tree_id, Leaf &leaf, leng_t pos) {
