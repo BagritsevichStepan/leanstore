@@ -142,6 +142,7 @@ auto InlineLockManager::GetHeldLocks(leng_t tree_id, Leaf &leaf, leng_t pos) -> 
   });
 
   held_key_it->second.page_hint = leaf.PageID();
+  held_key_it->second.slot_hint = pos;
   return held_key_it->second;
 }
 

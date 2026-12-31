@@ -25,6 +25,7 @@ enum class LockTarget : u8 { KEY, RANGE, KEY_AND_RANGE };
 struct HeldLocks {
   std::span<const u8> undo_payload;
   pageid_t page_hint;
+  leng_t slot_hint;
   InlineLock::Mode key = InlineLock::Mode::NONE;
   InlineLock::Mode range = InlineLock::Mode::NONE;
   InlineLock::Mode tail_range = InlineLock::Mode::NONE;

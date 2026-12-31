@@ -127,6 +127,23 @@ void BTreeNodeImpl<NodeHeader>::GetFullKeyOrUpperFence(leng_t pos, u32 key_len, 
 }
 
 template <class NodeHeader>
+auto BTreeNodeImpl<NodeHeader>::IsKeyEqual(leng_t pos, std::span<const u8> key) -> bool {
+  if (pos >= header.count) {
+    return false;
+  }
+
+  const leng_t prefix_len = header.prefix_len;
+  const leng_t suffix_len = slots[pos].key_length;
+
+  if (key.size() != static_cast<u32>(prefix_len) + suffix_len) {
+    return false;
+  }
+
+  return std::memcmp(key.data() + prefix_len, GetKey(pos), suffix_len) == 0 &&
+         std::memcmp(key.data(), GetPrefix(), prefix_len) == 0;
+}
+
+template <class NodeHeader>
 auto BTreeNodeImpl<NodeHeader>::IsKeyEqualToUpperFence(leng_t pos) -> bool {
   if (pos >= header.count) {
     return false;

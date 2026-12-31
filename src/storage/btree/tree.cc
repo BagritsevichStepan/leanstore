@@ -170,8 +170,8 @@ void BTree::ReleaseLocksInLeaf(SharedGuard<BTreeNode> &leaf, std::span<u8> key, 
     leaf->header.tail_range_lock.Unlock(held_locks.tail_range);
   }
 
-  bool found;
-  const leng_t pos = leaf->LowerBound(key, found, cmp_lambda_);
+  bool found = leaf->IsKeyEqual(held_locks.slot_hint, key);
+  const leng_t pos = found ? held_locks.slot_hint : leaf->LowerBound(key, found, cmp_lambda_);
   const bool is_deleted =
     found && held_locks.key == InlineLock::Mode::EXCLUSIVE && leaf->GetTupleHeader(pos).is_deleted;
 
