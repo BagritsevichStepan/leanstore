@@ -19,10 +19,10 @@ DEFINE_uint64(bm_virtual_gb, 4, "Size of virtual memory in GB");
 DEFINE_uint64(bm_physical_gb, 1, "Size of physical memory in GB");
 DEFINE_uint64(bm_alias_block_mb, 1024, "Size of worker-local aliasing area in MB");
 DEFINE_uint64(bm_system_virtual_gb, 1,
-              "SVCC in-page locking: size of the system pages (the B-tree of the locks of evicted pages) in GB, "
+              "Size of the system pages (the B-tree of the locks of evicted pages) in GB, "
               "the most it may grow to on disk. On top of bm_virtual_gb");
 DEFINE_uint64(bm_system_physical_mb, 4,
-              "SVCC in-page locking: memory of the system pages in MB, on top of bm_physical_gb");
+              "Memory of the system pages in MB, on top of bm_physical_gb");
 DEFINE_uint64(bm_evict_batch_size, 64, "Expected number of pages to be evicted during each eviction");
 DEFINE_bool(bm_enable_fair_eviction, true,
             "Whether to use fair extent eviction policy or not"
@@ -51,22 +51,10 @@ DEFINE_uint32(wal_recovery_threads, 1, "Number of threads used for recovery");
 // -----------------------------------------------------------------------------------
 /* Transaction */
 DEFINE_bool(txn_debug, false, "Enable debugging for transaction ops, including commit latency info");
-DEFINE_bool(txn_mvcc, false,
-            "Use Multi-Version CC if true; Single-Version otherwise"
-            "For SVCC, 2PL Wait-Die is implemented"
-            "For MVCC, Hyper-style MVCC with OCC validation (no predicate locking) is implemented"
-            "Note that, this MVCC impl suffers from phantom read -- it is acceptable for a simple prototype");
-DEFINE_bool(txn_lock_inpage, false,
-            "SVCC only: keep 2PL (No-Wait) locks in a lock table per B-tree leaf, attached to the leaf's buffer frame,"
-            " instead of in one global lock table. Mutually exclusive with txn_mvcc");
 DEFINE_string(txn_inpage_lock_policy, "nowait",
-              "SVCC in-page only: what a transaction does when it meets a conflicting lock"
+              "What a transaction does when it meets a conflicting lock"
               "(nowait: give up at once"
               "; waitdie: wait if older than the holders of the lock, give up otherwise)");
-DEFINE_string(txn_inpage_lock_granularity, "nextkey",
-              "SVCC in-page only: at which granularity a transaction locks"
-              "(nextkey: one lock per key, whose key and gap components are locked separately"
-              "; hierarchical: a lock per leaf page above the key locks, with the IS/IX/S/SIX/X modes)");
 DEFINE_string(txn_default_isolation_level, "ru",
               "The serializable mode used in LeanStore, only support two following modes"
               "(ru: READ_UNCOMMITTED, ser: SERIALIZABLE)");

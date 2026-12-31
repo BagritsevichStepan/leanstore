@@ -5,7 +5,7 @@
 #include "leanstore/env.h"
 #include "storage/blob/blob_manager.h"
 #include "transaction/svcc/inpage/evicted_lock_store.h"
-#include "transaction/svcc/inpage/manager/inpage_lock_manager.h"
+#include "transaction/svcc/inpage/manager/hierarchical_lock_manager.h"
 #include "transaction/svcc/inpage/page_lock_state.h"
 #include "transaction/transaction.h"
 
@@ -19,8 +19,6 @@ using leanstore::sync::ExclusiveGuard;
 using leanstore::sync::OptimisticGuard;
 using leanstore::sync::SharedGuard;
 using leanstore::transaction::Transaction;
-using leanstore::transaction::svcc::inpage::IsHierarchicalLocking;
-using leanstore::transaction::svcc::inpage::IsNextKeyLocking;
 using leanstore::transaction::svcc::inpage::PageLockState;
 
 namespace leanstore::storage {
@@ -51,18 +49,6 @@ void BTree::InitRoot(ExclusiveGuard<MetadataPage> &meta_page) {
 
 auto BTree::IsWalEnabled() const -> bool {
   return FLAGS_wal_enable && !system_;
-}
-
-auto BTree::IsMvcc() const -> bool {
-  return !system_ && transaction::IsMvcc();
-}
-
-auto BTree::IsSvccLockTable() const -> bool {
-  return !system_ && transaction::IsSvccLockTable();
-}
-
-auto BTree::IsSvccInPageLock() const -> bool {
-  return !system_ && transaction::IsSvccInPageLock();
 }
 
 void BTree::SetComparisonOperator(ComparisonLambda cmp_op) { cmp_lambda_ = cmp_op; }
@@ -151,20 +137,7 @@ void BTree::TrySplit(ExclusiveGuard<BTreeNode> &&parent, ExclusiveGuard<BTreeNod
 
   // split & retrieve new separator
   assert(parent->IsInner());
-  auto sep_info = node->FindSeparator(cmp_lambda_);
-
-  if (!node_is_inner && IsSvccInPageLock() && IsNextKeyLocking() && sep_info.is_truncated) {
-    auto node_locks = buffer_->BufferFramePage(node.PageID()).lock_state->Lock();
-
-    const leng_t right_pos = sep_info.slot + 1;
-    const u32 right_key_len = node->GetFullKeyOrUpperFenceLength(right_pos);
-    u8 right_key[right_key_len];
-    node->GetFullKeyOrUpperFence(right_pos, right_key_len, right_key);
-
-    if (!node_locks.lock_table.IsRangeLockFree({right_key, right_key_len})) {
-      sep_info = node->GetFullSeparator(sep_info.slot);
-    }
-  }
+  const auto sep_info = node->FindSeparator(cmp_lambda_);
 
   u8 sep_key[sep_info.len];
   node->GetSeparatorKey(sep_key, sep_info);
@@ -184,7 +157,7 @@ void BTree::TrySplit(ExclusiveGuard<BTreeNode> &&parent, ExclusiveGuard<BTreeNod
     assert(node->IsInner() == new_child->IsInner());
 
     // SVCC in-page: the locks of the keys that moved to the new leaf move along
-    if (IsSvccInPageLock() && !node_is_inner) {
+    if (!system_ && !node_is_inner) {
       auto &txn = transaction::Transaction::active_txn;
       auto *lock_manager = txn.InPageLockManager();
       const bool holds_page_lock = lock_manager->SplitPageLock(node.PageID(), new_child.PageID());
@@ -263,7 +236,7 @@ void BTree::EnsureSpaceForSplit(BTreeNode *to_split, std::span<u8> key) {
 void BTree::TryMerge(ExclusiveGuard<BTreeNode> &&parent, ExclusiveGuard<BTreeNode> &&left,
                      ExclusiveGuard<BTreeNode> &&right, leng_t left_pos) {
   // SVCC in-page: the locks of the two leaves must be able to live in one page
-  if (IsSvccInPageLock() && !right->IsInner()) {
+  if (!system_ && !right->IsInner()) {
     auto &txn = transaction::Transaction::active_txn;
     auto *lock_manager = txn.InPageLockManager();
 
@@ -272,21 +245,17 @@ void BTree::TryMerge(ExclusiveGuard<BTreeNode> &&parent, ExclusiveGuard<BTreeNod
     const transaction::svcc::inpage::PageLockMergeParams params{
       txn.worker_id, txn.start_ts, left_holds_page_lock, right_holds_page_lock};
 
-    const auto upper_fence = left->GetUpperFence();
-    const bool upper_fence_is_existing_key =
-      left->header.count > 0 && left->IsKeyEqualToUpperFence(left->header.count - 1);
-
     auto left_locks = buffer_->BufferFramePage(left.PageID()).lock_state->Lock();
     auto right_locks = buffer_->BufferFramePage(right.PageID()).lock_state->Lock();
 
-    if (!left_locks.CanMergeInto(right_locks, params, upper_fence, upper_fence_is_existing_key)) {
+    if (!left_locks.CanMergeInto(right_locks, params)) {
       return;
     }
   }
 
   if (left->MergeNodes(left_pos, parent.Ptr(), right.Ptr(), cmp_lambda_)) {
     // SVCC in-page: the locks of the left leaf move to the right one. MergeNodes() leaves the left page as is
-    if (IsSvccInPageLock() && !right->IsInner()) {
+    if (!system_ && !right->IsInner()) {
       auto *lock_manager = transaction::Transaction::active_txn.InPageLockManager();
 
       lock_manager->MergePageLock(left.PageID(), right.PageID());
@@ -367,31 +336,22 @@ void BTree::EnsureUnderfullInnersForMerge(BTreeNode *to_merge, std::span<u8> rep
 
 auto BTree::InsertIntoLeaf(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<BTreeNode> &node, std::span<u8> key,
                            std::span<const u8> payload, bool skip_locking) -> OpResult {
-  const bool lock_before_space_check = IsSvccInPageLock() && IsHierarchicalLocking();
-  if (!lock_before_space_check && !node->HasSpaceForKV(key.size(), payload.size())) {
-    return OpResult::NEED_SPLIT;
-  }
-
   /* Check if current key exists or not */
   bool found;
-  auto pos = node->LowerBound(key, found, cmp_lambda_);
+  node->LowerBound(key, found, cmp_lambda_);
   if (found) {
-    if (IsSvccInPageLock() && !skip_locking && !node.TryLockRead(metadata_slotid_, key, pos, true)) {
+    if (!system_ && !skip_locking && !node.TryLockRead(metadata_slotid_, key)) {
       return OpResult::ABORT_TX;
     }
     return OpResult::DUPLICATE;
   }
 
   /* Concurrency control */
-  if (IsSvccLockTable() && !node.TryLock(metadata_slotid_, 0UL, {}, key)) {
+  if (!system_ && !skip_locking && !node.TryLockWrite(metadata_slotid_, {}, key)) {
     return OpResult::ABORT_TX;
   }
 
-  if (IsSvccInPageLock() && !skip_locking && !node.TryLockInsert(metadata_slotid_, key, pos)) {
-    return OpResult::ABORT_TX;
-  }
-
-  if (lock_before_space_check && !node->HasSpaceForKV(key.size(), payload.size())) {
+  if (!node->HasSpaceForKV(key.size(), payload.size())) {
     return OpResult::NEED_SPLIT;
   }
 
@@ -401,10 +361,7 @@ auto BTree::InsertIntoLeaf(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<B
     ExclusiveGuard<BTreeNode> node_locked(std::move(node));
     parent.ValidateOrRestart();
 
-    if (IsMvcc() && !node_locked.TryLock(metadata_slotid_, 0UL, {}, key)) { return OpResult::ABORT_TX; }
-
-    pos = node_locked->InsertKeyValue(key, payload, cmp_lambda_);
-    if (IsMvcc()) { node_locked->UpdateTimestamp(pos, transaction::Transaction::TUPLE_UNDO_TIMESTAMP); }
+    node_locked->InsertKeyValue(key, payload, cmp_lambda_);
 
     if (IsWalEnabled()) { defer_log.Construct<WALInsert>(node_locked, key, payload); }
   }
@@ -417,27 +374,11 @@ auto BTree::UpdateLeafEntry(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<
                             bool skip_locking) -> OpResult {
   auto curr_payload = node->GetPayload(slot_id);
 
-  const bool lock_before_space_check = IsSvccInPageLock() && IsHierarchicalLocking();
-  if (!lock_before_space_check && payload.size() > curr_payload.size() &&
-      !node->HasSpaceForKV(key.size(), payload.size() - curr_payload.size())) {
-    return OpResult::NEED_SPLIT;
-  }
-
-  // SVCC
-  auto tuple_ts = node->GetTimestamp(slot_id);
-  if (!IsSvccInPageLock()) {
-    node.ValidateOrRestart(false);
-  }
-
-  if (IsSvccLockTable() && !node.TryLock(metadata_slotid_, tuple_ts, curr_payload, key)) {
+  if (!system_ && !skip_locking && !node.TryLockWrite(metadata_slotid_, curr_payload, key)) {
     return OpResult::ABORT_TX;
   }
 
-  if (IsSvccInPageLock() && !skip_locking && !node.TryLockUpdate(metadata_slotid_, curr_payload, key)) {
-    return OpResult::ABORT_TX;
-  }
-
-  if (lock_before_space_check && payload.size() > curr_payload.size() &&
+  if (payload.size() > curr_payload.size() &&
       !node->HasSpaceForKV(key.size(), payload.size() - curr_payload.size())) {
     return OpResult::NEED_SPLIT;
   }
@@ -445,11 +386,6 @@ auto BTree::UpdateLeafEntry(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<
   // only lock leaf
   ExclusiveGuard<BTreeNode> node_locked(std::move(node));
   parent.ValidateOrRestart();
-  // MVCC
-  if (IsMvcc() && !node_locked.TryLock(metadata_slotid_, node_locked->GetTimestamp(slot_id),
-                                       node_locked->GetPayload(slot_id), key)) {
-    return OpResult::ABORT_TX;
-  }
   // Log previous payload, trigger func utility if provided, and remove the entry
   if (IsWalEnabled()) {
     auto &entry   = node_locked.PrepareWalEntry<WALRemove>(0);
@@ -458,9 +394,8 @@ auto BTree::UpdateLeafEntry(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<
   }
   if (func) { func(curr_payload); }
   // Update key-value
-  node_locked->RemoveSlot(slot_id, false);
-  slot_id = node_locked->InsertKeyValue(key, payload, cmp_lambda_);
-  if (IsMvcc()) { node_locked->UpdateTimestamp(slot_id, transaction::Transaction::TUPLE_UNDO_TIMESTAMP); }
+  node_locked->RemoveSlot(slot_id);
+  node_locked->InsertKeyValue(key, payload, cmp_lambda_);
 
   if (IsWalEnabled()) { GenerateWAL<ExclusiveGuard<BTreeNode>, WALInsert>(node_locked, key, payload); }
   // --------------------------------------------------------------------------
@@ -469,57 +404,24 @@ auto BTree::UpdateLeafEntry(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<
 
 // -------------------------------------------------------------------------------------
 auto BTree::LookUp(std::span<u8> key, const AccessPayloadFunc &read_cb) -> OpResult {
-  auto &txn                      = Transaction::active_txn;
-  const bool needs_version_chain = IsMvcc() && txn.iso_level >= transaction::IsolationLevel::SNAPSHOT_ISOLATION;
-
   while (true) {
     try {
       OptimisticGuard<BTreeNode> node = FindLeafOptimistic(key);
 
-      if (!IsSvccInPageLock() && !node.TryLockShared(metadata_slotid_, key)) {
-        return OpResult::ABORT_TX;
-      }
-
       bool found;
       leng_t pos = node->LowerBound(key, found, cmp_lambda_);
 
-      if (IsSvccInPageLock() && !node.TryLockRead(metadata_slotid_, key, pos, found)) {
+      if (!system_ && !node.TryLockRead(metadata_slotid_, key)) {
         return OpResult::ABORT_TX;
       }
 
-      // Own write is always visible regardless of isolation level
-      if (IsMvcc() && node.OwnTuple(metadata_slotid_, key)) {
-        Ensure(found);
-        read_cb(node->GetPayload(pos));
-        return OpResult::OK;
-      }
-
-      // MVCC: check if we need to access version chain
-      if (needs_version_chain) {
-        LOCKABLE_TUPLE_STACK(lockable, key, metadata_slotid_);
-        auto tuple_ts = found ? node->GetTimestamp(pos) : transaction::INVALID_TS;
-        node.ValidateOrRestart(false);
-
-        // If key missing, it means that has never been existed
-        if (!found) { return OpResult::NOT_FOUND; }
-
-        // If current version too new for our snapshot -- walk version chain
-        if (txn.start_ts < tuple_ts) {
-          auto read_success = txn.LookupVersionChain(lockable, read_cb, tuple_ts);
-          txn.UpdateTupleReadTS(lockable, tuple_ts);
-          return read_success ? OpResult::OK : OpResult::NOT_FOUND;
-        }
-
-        // Current version visible -- record read TS for validation, then fall through
-        txn.UpdateTupleReadTS(lockable, tuple_ts);
-      } else if (!found) {
+      if (!found) {
         return OpResult::NOT_FOUND;
       }
 
       // Happy path
       auto payload = node->GetPayload(pos);
       node.ValidateOrRestart(false);
-      if (IsMvcc() && payload.empty()) { return OpResult::NOT_FOUND; }
       read_cb(payload);
       return OpResult::OK;
     } catch (const sync::RestartException &) {}
@@ -603,24 +505,15 @@ auto BTree::Remove(std::span<u8> key, bool skip_locking) -> OpResult {
       auto slot_id = node->LowerBound(key, found, cmp_lambda_);
       // TODO(XXX): Should we return OpResult::ABORT_TX here if an uncommited txn deleted the key?
       if (!found) {
-        if (IsSvccInPageLock() && !skip_locking && !node.TryLockRead(metadata_slotid_, key, slot_id, false)) {
+        if (!system_ && !skip_locking && !node.TryLockRead(metadata_slotid_, key)) {
           return OpResult::ABORT_TX;
         }
         return OpResult::NOT_FOUND;
       }
 
       // Concurrency control
-      auto tuple_ts = node->GetTimestamp(slot_id);
-      auto payload  = node->GetPayload(slot_id);
-      if (!IsSvccInPageLock()) {
-        node.ValidateOrRestart(false);
-      }
-
-      if (IsSvccLockTable() && !node.TryLock(metadata_slotid_, tuple_ts, payload, key)) {
-        return OpResult::ABORT_TX;
-      }
-
-      if (IsSvccInPageLock() && !skip_locking && !node.TryLockDelete(metadata_slotid_, payload, key, slot_id)) {
+      auto payload = node->GetPayload(slot_id);
+      if (!system_ && !skip_locking && !node.TryLockWrite(metadata_slotid_, payload, key)) {
         return OpResult::ABORT_TX;
       }
 
@@ -637,13 +530,7 @@ auto BTree::Remove(std::span<u8> key, bool skip_locking) -> OpResult {
         ExclusiveGuard<BTreeNode> node_locked(std::move(node));
         ExclusiveGuard<BTreeNode> right_locked(buffer_, parent_locked->GetChild(node_pos + 1));
 
-        // Update by remove then insert
-        if (IsMvcc() && !node_locked.TryLock(metadata_slotid_, node_locked->GetTimestamp(slot_id),
-                                             node_locked->GetPayload(slot_id), key)) {
-          return OpResult::ABORT_TX;
-        }
-        node_locked->RemoveSlot(slot_id, IsMvcc());
-        if (IsMvcc()) { node_locked->UpdateTimestamp(slot_id, transaction::Transaction::TUPLE_UNDO_TIMESTAMP); }
+        node_locked->RemoveSlot(slot_id);
         // --------------------------------------------------------------------------
         // WAL Remove
         if (IsWalEnabled()) {
@@ -659,13 +546,7 @@ auto BTree::Remove(std::span<u8> key, bool skip_locking) -> OpResult {
       } else {
         ExclusiveGuard<BTreeNode> node_locked(std::move(node));
         parent.ValidateOrRestart();
-        // Update by remove then insert
-        if (IsMvcc() && !node_locked.TryLock(metadata_slotid_, node_locked->GetTimestamp(slot_id),
-                                             node_locked->GetPayload(slot_id), key)) {
-          return OpResult::ABORT_TX;
-        }
-        node_locked->RemoveSlot(slot_id, IsMvcc());
-        if (IsMvcc()) { node_locked->UpdateTimestamp(slot_id, transaction::Transaction::TUPLE_UNDO_TIMESTAMP); }
+        node_locked->RemoveSlot(slot_id);
         // --------------------------------------------------------------------------
         // WAL Remove
         if (IsWalEnabled()) {
@@ -697,7 +578,7 @@ auto BTree::Update(std::span<u8> key, std::span<const u8> payload, const AccessP
       bool found;
       auto slot_id = node->LowerBound(key, found, cmp_lambda_);
       if (!found) {
-        if (IsSvccInPageLock() && !node.TryLockRead(metadata_slotid_, key, slot_id, false)) {
+        if (!system_ && !node.TryLockRead(metadata_slotid_, key)) {
           return OpResult::ABORT_TX;
         }
         return OpResult::NOT_FOUND;
@@ -724,24 +605,15 @@ auto BTree::UpdateInPlace(std::span<u8> key, const ModifyPayloadFunc &func, Fixe
       bool found;
       auto pos = node->LowerBound(key, found, cmp_lambda_);
       if (!found) {
-        if (IsSvccInPageLock() && !node.TryLockRead(metadata_slotid_, key, pos, false)) {
+        if (!system_ && !node.TryLockRead(metadata_slotid_, key)) {
           return OpResult::ABORT_TX;
         }
         return OpResult::NOT_FOUND;
       }
 
       /* Concurrency control */
-      auto tuple_ts = node->GetTimestamp(pos);
-      auto curr_payload  = node->GetPayload(pos);
-      if (!IsSvccInPageLock()) {
-        node.ValidateOrRestart(false);
-      }
-
-      if (IsSvccLockTable() && !node.TryLock(metadata_slotid_, tuple_ts, curr_payload, key)) {
-        return OpResult::ABORT_TX;
-      }
-
-      if (IsSvccInPageLock() && !node.TryLockUpdate(metadata_slotid_, curr_payload, key)) {
+      auto curr_payload = node->GetPayload(pos);
+      if (!system_ && !node.TryLockWrite(metadata_slotid_, curr_payload, key)) {
         return OpResult::ABORT_TX;
       }
 
@@ -750,13 +622,9 @@ auto BTree::UpdateInPlace(std::span<u8> key, const ModifyPayloadFunc &func, Fixe
       {
         ExclusiveGuard<BTreeNode> node_locked(std::move(node));
         auto payload = node_locked->GetPayload(pos);
-        if (IsMvcc() && !node_locked.TryLock(metadata_slotid_, node_locked->GetTimestamp(pos), payload, key)) {
-          return OpResult::ABORT_TX;
-        }
 
         /* Modify the record, and store the after-value */
         func(payload);
-        if (IsMvcc()) { node_locked->UpdateTimestamp(pos, transaction::Transaction::TUPLE_UNDO_TIMESTAMP); }
         if (IsWalEnabled() && delta != nullptr) { delta->UpdateDeltaPayload(payload); }
 
         /* Generate the delta record */
@@ -788,60 +656,13 @@ auto BTree::AccessRecord(OptimisticGuard<BTreeNode> &node, u64 pos, const Access
   u8 key[full_key_length];
   std::memcpy(key, node->GetPrefix(), prefix_len);
   std::memcpy(key + prefix_len, node->GetKey(pos), key_length);
-  if (!IsSvccInPageLock()) {
-    node.ValidateOrRestart(false);
-  }
-
-  auto key_span = std::span<u8>{key, full_key_length};
-
-  // Concurrency Control
-  if (IsSvccInPageLock() && !node.TryLockScanRecord(metadata_slotid_, key_span)) {
-    return OpResult::ABORT_TX;
-  }
-
-  if (!IsSvccInPageLock() && !node.TryLockShared(metadata_slotid_, key_span)) {
-    return OpResult::ABORT_TX;
-  }
 
   // Actual scan read
   auto payload = node->GetPayload(pos);
   node.ValidateOrRestart(false);
 
-  auto &txn    = transaction::Transaction::active_txn;
-
-  if (IsMvcc() && txn.iso_level >= transaction::IsolationLevel::SNAPSHOT_ISOLATION) {
-    LOCKABLE_TUPLE_STACK(lockable, key_span, metadata_slotid_);
-    auto latest_tuple_ts = node->GetTimestamp(pos);
-    if (txn.start_ts < latest_tuple_ts) {
-      auto read_success = txn.LookupVersionChain(
-        lockable,
-        [&](std::span<const u8> tuple_data) {
-          payload = std::span<u8>(const_cast<u8 *>(tuple_data.data()), tuple_data.size());
-        },
-        latest_tuple_ts);
-      txn.UpdateTupleReadTS(lockable, latest_tuple_ts);
-      // TODO(XXX): What should we do if this tuple version is a deleted one?
-      if (read_success) {
-        auto ret = fn(key_span, payload);
-        return (ret) ? OpResult::OK : OpResult::STOP_SCAN;
-      }
-
-      return OpResult::OK;
-    }
-    txn.UpdateTupleReadTS(lockable, latest_tuple_ts);
-  }
-
-  auto ret = fn(key_span, payload);
+  auto ret = fn({key, full_key_length}, payload);
   return (ret) ? OpResult::OK : OpResult::STOP_SCAN;
-}
-
-auto BTree::LockScanTail(OptimisticGuard<BTreeNode> &node, leng_t pos) -> bool {
-  if (pos > 0 && node->IsKeyEqualToUpperFence(pos - 1)) {
-    node.ValidateOrRestart(false);
-    return true;
-  }
-
-  return node.TryLockScanStop(metadata_slotid_, pos);
 }
 
 auto BTree::ScanAscending(std::span<u8> key, const AccessRecordFunc &fn) -> OpResult {
@@ -849,19 +670,16 @@ auto BTree::ScanAscending(std::span<u8> key, const AccessRecordFunc &fn) -> OpRe
     try {
       auto node = FindLeafOptimistic(key);
 
-      if (IsSvccInPageLock() && !node.TryLockScanLeaf(metadata_slotid_)) { return OpResult::ABORT_TX; }
+      if (!system_ && !node.TryLockScanLeaf()) { return OpResult::ABORT_TX; }
 
       bool unused;
       auto pos = node->LowerBound(key, unused, cmp_lambda_);
       while (true) {
         if (pos < node->header.count) {
           auto op_ret = AccessRecord(node, pos, fn);
-          if (op_ret == OpResult::ABORT_TX) { return op_ret; }
           if (op_ret == OpResult::STOP_SCAN) { return OpResult::OK; }
           pos++;
         } else {
-          if (IsSvccInPageLock() && !LockScanTail(node, pos)) { return OpResult::ABORT_TX; }
-
           // The next leaf is found by a descent, not by next_leaf_node: a merge doesn't update the left neighbor
           // of the leaf merged away, which then still points to that dead leaf
           if (node->header.upper_fence.len == 0) {
@@ -881,7 +699,7 @@ auto BTree::ScanAscending(std::span<u8> key, const AccessRecordFunc &fn) -> OpRe
           node.ValidateOrRestart(false);
 
           node = FindLeafOptimistic(next_key);
-          if (IsSvccInPageLock() && !node.TryLockScanLeaf(metadata_slotid_)) { return OpResult::ABORT_TX; }
+          if (!system_ && !node.TryLockScanLeaf()) { return OpResult::ABORT_TX; }
           pos = node->LowerBound(next_key, unused, cmp_lambda_);
         }
       }
@@ -971,7 +789,7 @@ auto BTree::ExtractAscending(std::span<u8> key, const KeyPredicateFunc &matches,
 
           const u32 key_len = prefix_len + slot_key_len;
           consume({record_key, key_len}, leaf->GetPayload(first_pos));
-          leaf->RemoveSlot(first_pos, false);
+          leaf->RemoveSlot(first_pos);
         }
 
         if (!is_range_end_in_current_leaf && !is_last_leaf) {
@@ -1014,24 +832,17 @@ auto BTree::ScanDescending(std::span<u8> key, const AccessRecordFunc &fn) -> OpR
   while (true) {
     try {
       auto node = FindLeafOptimistic(key);
-      if (IsSvccInPageLock() && !node.TryLockScanLeaf(metadata_slotid_)) { return OpResult::ABORT_TX; }
+      if (!system_ && !node.TryLockScanLeaf()) { return OpResult::ABORT_TX; }
       bool found;
       int pos = static_cast<int>(node->LowerBound(key, found, cmp_lambda_));
       // LowerBound search always return the first position whose key >= the search key
       // hence, if LowerBound doesn't give an exact match, the found key will > search key as we scan desc,
       // any key > search key should be overlooked, i.e. start from pos - 1
-      if (!found) {
-        if (IsSvccInPageLock() && !LockScanTail(node, static_cast<leng_t>(pos))) {
-          return OpResult::ABORT_TX;
-        }
-
-        pos--;
-      }
+      if (!found) { pos--; }
       while (true) {
         while (pos >= 0) {
           if (pos < node->header.count) {
             auto op_ret = AccessRecord(node, pos, fn);
-            if (op_ret == OpResult::ABORT_TX) { return op_ret; }
             if (op_ret == OpResult::STOP_SCAN) { return OpResult::OK; }
           }
           pos--;
@@ -1050,10 +861,7 @@ auto BTree::ScanDescending(std::span<u8> key, const AccessRecordFunc &fn) -> OpR
 
         node = FindLeafOptimistic(prev_key);
 
-        if (IsSvccInPageLock() &&
-            (!node.TryLockScanLeaf(metadata_slotid_) || !LockScanTail(node, node->header.count))) {
-          return OpResult::ABORT_TX;
-        }
+        if (!system_ && !node.TryLockScanLeaf()) { return OpResult::ABORT_TX; }
 
         pos  = node->header.count - 1;
       }
@@ -1068,14 +876,7 @@ auto BTree::CountEntries() -> u64 {
 
   return IterateAllNodes(
     node, [](BTreeNode &) { return 0; },
-    [this](BTreeNode &node) {
-      auto ret = node.header.count;
-      for (auto idx = 0; idx < node.header.count; idx++) {
-        if (IsMvcc()) { assert(node.GetTimestamp(idx) != transaction::INVALID_TS); }
-        if (node.slots[idx].payload_length == 0) { ret--; }
-      }
-      return ret;
-    });
+    [](BTreeNode &node) { return node.header.count; });
 }
 
 // -------------------------------------------------------------------------------------
@@ -1095,37 +896,8 @@ auto BTree::CountPages() -> u64 {
   return IterateAllNodes(node, [](BTreeNode &) { return 1; }, [](BTreeNode &) { return 1; });
 }
 
-auto BTree::GetTimestamp(std::span<u8> key) -> timestamp_t {
-  while (true) {
-    try {
-      auto node = FindLeafOptimistic(key);
-      bool found;
-      auto pos = node->LowerBound(key, found, cmp_lambda_);
-      if (!found) { return transaction::INVALID_TS; }
-      return node->GetTimestamp(pos);
-    } catch (const sync::RestartException &) {}
-  }
-}
-
-/* Transaction commit will call this function to update tuples' timestamp */
-void BTree::UpdateTimestamp(std::span<u8> key, timestamp_t commit_ts) {
-  while (true) {
-    try {
-      auto node = FindLeafOptimistic(key);
-      bool found;
-      auto pos = node->LowerBound(key, found, cmp_lambda_);
-      if (found) {
-        ExclusiveGuard<BTreeNode> node_locked(std::move(node));
-        assert(node_locked->GetTimestamp(pos) == transaction::INVALID_TS);
-        node_locked->UpdateTimestamp(pos, commit_ts);
-      }
-      return;
-    } catch (const sync::RestartException &) {}
-  }
-}
-
 auto BTree::ReleaseInPageLock(std::span<const u8> key, pageid_t leaf_hint,
-                              transaction::svcc::inpage::LockReleaseParams params) -> std::vector<wid_t> {
+                              const transaction::svcc::inpage::LockPolicyParams &params) -> std::vector<wid_t> {
   // 1. Fast path: the lock is still in the table of the hint leaf. A held lock is in exactly one table,
   // so finding the key there means it is ours. Absent => split/merge moved it away
   auto hint_lock_state = buffer_->BufferFramePage(leaf_hint).lock_state.get();
@@ -1154,7 +926,7 @@ auto BTree::ReleaseInPageLock(std::span<const u8> key, pageid_t leaf_hint,
         if (lock_state == nullptr) {
           // An inner node
           OptimisticGuard<BTreeNode> node(buffer_, child, parent);
-          child = key.empty() ? node->header.right_most_child : node->FindChild(key, cmp_lambda_);
+          child = node->FindChild(key, cmp_lambda_);
           parent = std::move(node);
           continue;
         }
@@ -1170,7 +942,7 @@ auto BTree::ReleaseInPageLock(std::span<const u8> key, pageid_t leaf_hint,
         Ensure(guard.IsEvictedWithLocks());
 
         auto workers_to_wake = buffer_->EvictedLocks().Release(child, key, params);
-        const auto page_workers_to_wake = guard.UnlockPageIntention(params.policy);
+        const auto page_workers_to_wake = guard.UnlockPageIntention(params);
         workers_to_wake.insert(workers_to_wake.end(), page_workers_to_wake.begin(), page_workers_to_wake.end());
 
         return workers_to_wake;

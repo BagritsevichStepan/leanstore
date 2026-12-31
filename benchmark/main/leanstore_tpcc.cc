@@ -32,7 +32,7 @@ auto main(int argc, char **argv) -> int {
     FLAGS_tpcc_warehouse_count, true, true, true, static_cast<double>(FLAGS_txn_rate) / FLAGS_worker_count, *db);
 
   // TPC-C loader
-  const std::string load_isolation_level = FLAGS_txn_lock_inpage ? "ru" : FLAGS_txn_default_isolation_level;
+  const std::string load_isolation_level = "ru";
   db->worker_pool.ScheduleSyncJob(0, [&]() {
     db->StartTransaction(0, leanstore::Transaction::Mode::OLTP, load_isolation_level);
     tpcc->LoadItem();

@@ -4,20 +4,16 @@
 #include "leanstore/statistics.h"
 #include "storage/btree/node.h"
 #include "storage/page.h"
-#include "transaction/mvcc/lock_manager.h"
 #include "transaction/transaction_manager.h"
 
 #include <cstring>
 
 namespace leanstore::transaction {
 
-thread_local timestamp_t Transaction::TUPLE_UNDO_TIMESTAMP;
 thread_local Transaction Transaction::active_txn = Transaction();
 
 void Transaction::Initialize(TransactionManager *manager, timestamp_t start_timestamp, Type txn_type,
                              IsolationLevel level, Mode txn_mode) {
-  TUPLE_UNDO_TIMESTAMP = INVALID_TS;  // Reset undo timestamp for normal processing
-
   //--------------------------
   manager_      = manager;
   is_read_only_ = true;
@@ -52,22 +48,8 @@ auto Transaction::LogWorker() -> recovery::LogWorker & { return manager_->log_ma
 
 auto Transaction::BufferPool() -> buffer::BufferManager * { return manager_->buffer_; }
 
-auto Transaction::LockManager() -> transaction::ILockManager * { return manager_->lock_manager_.get(); }
-
-auto Transaction::InPageLockManager() -> transaction::svcc::inpage::InPageLockManager * {
+auto Transaction::InPageLockManager() -> transaction::svcc::inpage::HierarchicalLockManager * {
   return manager_->inpage_lock_manager_.get();
-}
-
-auto Transaction::LookupVersionChain(const LockableTuple *key, const AccessPayloadFunc &read_cb,
-                                     timestamp_t &out_tuple_ts) -> bool {
-  Ensure(FLAGS_txn_mvcc);
-  return manager_->version_manager_->ReadValidVersion(start_ts, key, read_cb, out_tuple_ts);
-}
-
-void Transaction::UpdateTupleReadTS(const LockableTuple *key, timestamp_t tuple_ts) {
-  Ensure(FLAGS_txn_mvcc && IsRunning());
-  reinterpret_cast<mvcc::LockManager *>(LockManager())
-    ->SetTupleTimestamp(key, tuple_ts, iso_level == IsolationLevel::SERIALIZABLE);
 }
 
 /**

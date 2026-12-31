@@ -101,10 +101,12 @@ TEST_F(TestBufferManager, BasicTestWithExtent) {
   for (size_t idx = 0; idx < extent_count; idx++) { start_pids.emplace_back(buffer_->AllocExtent(idx)); }
   auto total_ext_size = ExtentList::TotalSizeExtents(extent_count - 1);
 
-  EXPECT_THAT(start_pids[0], ::testing::AllOf(::testing::Ge(N_PAGES + 1), ::testing::Le(N_PAGES * 2 + 1)));
+  // The extents follow the database pages and the system pages
+  const auto first_extent_pid = N_PAGES + SystemPagePool::VirtualCount() + 1;
+  EXPECT_THAT(start_pids[0], IsInRange<pageid_t>(first_extent_pid, first_extent_pid + N_PAGES));
   EXPECT_EQ(buffer_->physical_used_cnt_, total_ext_size + 1);
   for (auto idx = 0U; idx < extent_count; idx++) {
-    EXPECT_THAT(start_pids[idx], ::testing::AllOf(::testing::Ge(N_PAGES + 1), ::testing::Le(N_PAGES * 2 + 1)));
+    EXPECT_THAT(start_pids[idx], IsInRange<pageid_t>(first_extent_pid, first_extent_pid + N_PAGES));
     CHECK_EXTENT_PAGE_STATE(sync::PageState::EXCLUSIVE, start_pids[idx], ExtentList::ExtentSize(idx));
     for (auto pid = start_pids[idx]; pid < start_pids[idx] + ExtentList::ExtentSize(idx); pid++) {
       auto &ps = buffer_->GetPageState(pid);

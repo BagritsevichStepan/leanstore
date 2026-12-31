@@ -84,7 +84,6 @@ ts,committed_tx,aborted_tx,precommited_tx,commit_rounds,bm_rmb,bm_wmb,bm_evict,l
 ## Known issues
 
 - **YCSB does not catch `AbortTransaction`**: under `ser` it crashes on the first conflict. Use TPC-C until fixed.
-- **SVCC with the global lock table crashes on TPC-C under `ser`** (heap corruption, already on HEAD).
 - TPC-C runs with `manually_handle_isolation_anomalies=true`: it silently skips anomalies meant for `ru`, so it is no correctness check.
 - No correctness check after a run (TPC-C consistency conditions are not implemented).
 

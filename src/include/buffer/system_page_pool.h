@@ -19,9 +19,9 @@ class BufferManager;
  */
 class SystemPagePool {
  public:
-  /* Page ids of the system pages (--bm_system_virtual_gb), 0 without SVCC in-page locking: the pool is only for it */
+  /* Page ids of the system pages (--bm_system_virtual_gb) */
   static auto VirtualCount() -> u64;
-  /* Memory budget in pages (--bm_system_physical_mb), 0 without SVCC in-page locking */
+  /* Memory budget in pages (--bm_system_physical_mb) */
   static auto PhysicalCount() -> u64;
 
   /* The memory budget is PhysicalCount() */

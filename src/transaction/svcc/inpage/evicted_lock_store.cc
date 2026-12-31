@@ -1,6 +1,5 @@
 #include "transaction/svcc/inpage/evicted_lock_store.h"
 #include "common/exceptions.h"
-#include "transaction/svcc/inpage/lock_state/next_key_lock_state.h"
 #include "transaction/svcc/inpage/lock_state/no_wait_lock_state.h"
 #include "transaction/svcc/inpage/lock_state/wait_die_lock_state.h"
 
@@ -31,17 +30,11 @@ auto StoreKey(pageid_t pid, std::span<const u8> key) -> std::vector<u8> {
 }
 
 template <class LockState>
-auto ReleaseSpilledLock(std::span<u8> lock_payload, LockReleaseParams params)
+auto ReleaseSpilledLock(std::span<u8> lock_payload, const LockPolicyParams &params)
   -> std::pair<std::vector<wid_t>, bool> {
   LockState lock = LockState::FromRawBytes(lock_payload);
 
-  std::vector<wid_t> workers_to_wake;
-  if constexpr (IS_NEXT_KEY_LOCK_STATE<LockState>) {
-    workers_to_wake = lock.Release(params.scope, params.policy.txn_ts, params.policy.exclusive);
-  } else {
-    workers_to_wake = lock.Release(params.policy.txn_ts, params.policy.exclusive);
-  }
-
+  auto workers_to_wake = lock.Release(params.txn_ts, params.exclusive);
   const bool lock_is_free = lock.IsFree();
 
   auto lock_raw_bytes = lock.ToRawBytes();
@@ -83,11 +76,8 @@ void EvictedLockStore::Restore(pageid_t pid, PageLockTable &table) {
   Ensure(extraction_result == OpResult::OK);
 }
 
-auto EvictedLockStore::Release(pageid_t pid, std::span<const u8> key, LockReleaseParams params)
+auto EvictedLockStore::Release(pageid_t pid, std::span<const u8> key, const LockPolicyParams &params)
   -> std::vector<wid_t> {
-  const bool is_next_key_locking = IsNextKeyLocking();
-  const bool is_no_wait = IsNoWait();
-
   auto stored_key = StoreKey(pid, key);
 
   std::vector<wid_t> workers_to_wake;
@@ -96,19 +86,8 @@ auto EvictedLockStore::Release(pageid_t pid, std::span<const u8> key, LockReleas
   auto update_result = tree_.UpdateInPlace(
     stored_key,
     [&](std::span<u8> payload) {
-      std::pair<std::vector<wid_t>, bool> released;
-
-      if (is_next_key_locking) {
-        if (is_no_wait) {
-          released = ReleaseSpilledLock<NextKeyLockState<NoWaitLockState>>(payload, params);
-        } else {
-          released = ReleaseSpilledLock<NextKeyLockState<WaitDieLockState>>(payload, params);
-        }
-      } else if (is_no_wait) {
-        released = ReleaseSpilledLock<NoWaitLockState>(payload, params);
-      } else {
-        released = ReleaseSpilledLock<WaitDieLockState>(payload, params);
-      }
+      auto released = IsNoWait() ? ReleaseSpilledLock<NoWaitLockState>(payload, params)
+                                 : ReleaseSpilledLock<WaitDieLockState>(payload, params);
 
       workers_to_wake = std::move(released.first);
       lock_is_free = released.second;

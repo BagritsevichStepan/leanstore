@@ -3,7 +3,6 @@
 #include "common/exceptions.h"
 #include "common/utils.h"
 #include "leanstore/config.h"
-#include "transaction/cc_mode.h"
 
 #include "fmt/format.h"
 #include "spdlog/spdlog.h"
@@ -15,11 +14,11 @@
 namespace leanstore::buffer {
 
 auto SystemPagePool::VirtualCount() -> u64 {
-  return transaction::IsSvccInPageLock() ? FLAGS_bm_system_virtual_gb * GB / PAGE_SIZE : 0;
+  return FLAGS_bm_system_virtual_gb * GB / PAGE_SIZE;
 }
 
 auto SystemPagePool::PhysicalCount() -> u64 {
-  return transaction::IsSvccInPageLock() ? FLAGS_bm_system_physical_mb * MB / PAGE_SIZE : 0;
+  return FLAGS_bm_system_physical_mb * MB / PAGE_SIZE;
 }
 
 SystemPagePool::SystemPagePool(BufferManager &buffer, pageid_t first_pid, u64 virtual_count)

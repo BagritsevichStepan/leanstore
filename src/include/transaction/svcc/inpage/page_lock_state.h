@@ -3,7 +3,7 @@
 #include "common/exceptions.h"
 #include "common/typedefs.h"
 #include "transaction/svcc/inpage/detail/spin_latch.h"
-#include "transaction/svcc/inpage/lock_granularity.h"
+#include "transaction/svcc/inpage/lock_policy.h"
 #include "transaction/svcc/inpage/page_lock/hierarchical_lock.h"
 #include "transaction/svcc/inpage/page_lock/page_lock_mode.h"
 #include "transaction/svcc/inpage/page_lock_table.h"
@@ -31,16 +31,15 @@ class PageLockState {
 
     auto TryLockPage(const PageLockAcquisitionParams &params) -> LockAcquisitionStatus;
     auto UnlockPage(PageLockReleaseParams params) -> std::vector<wid_t>;
-    auto UnlockPageIntention(LockPolicyParams policy) -> std::vector<wid_t>;
+    auto UnlockPageIntention(const LockPolicyParams &params) -> std::vector<wid_t>;
 
-    auto TryRelease(std::span<const u8> key, LockReleaseParams params) -> std::optional<std::vector<wid_t>>;
-    auto Release(std::span<const u8> key, LockReleaseParams params) -> std::vector<wid_t>;
+    auto TryRelease(std::span<const u8> key, const LockPolicyParams &params) -> std::optional<std::vector<wid_t>>;
+    auto Release(std::span<const u8> key, const LockPolicyParams &params) -> std::vector<wid_t>;
 
     auto SplitInto(timestamp_t txn_ts, bool holds_shared, Guard &right, std::span<const u8> separator,
                    const ComparisonLambda &cmp) -> std::vector<wid_t>;
 
-    auto CanMergeInto(Guard &right, PageLockMergeParams params, std::span<const u8> left_upper_fence,
-                      bool left_upper_fence_is_existing_key) -> bool;
+    auto CanMergeInto(Guard &right, PageLockMergeParams params) -> bool;
     auto MergeInto(Guard &right) -> std::vector<wid_t>;
 
     auto IsInMemory() const -> bool;
@@ -86,24 +85,26 @@ inline auto PageLockState::Guard::IsEvictedWithLocks() const -> bool {
 }
 
 inline auto PageLockState::Guard::TryLockPage(const PageLockAcquisitionParams &params) -> LockAcquisitionStatus {
-  Ensure(IsHierarchicalLocking());
   return owner_.page_lock_.TryAcquire(params);
 }
 
 inline auto PageLockState::Guard::UnlockPage(PageLockReleaseParams params) -> std::vector<wid_t> {
-  Ensure(IsHierarchicalLocking());
   return owner_.page_lock_.Release(params);
 }
 
-inline auto PageLockState::Guard::UnlockPageIntention(LockPolicyParams policy) -> std::vector<wid_t> {
-  if (!policy.exclusive || !IsHierarchicalLocking()) {
+inline auto PageLockState::Guard::UnlockPageIntention(const LockPolicyParams &params) -> std::vector<wid_t> {
+  if (!params.exclusive) {
     return {};
   }
-  return UnlockPage({PageLockMode::INTENTION_EXCLUSIVE, policy.worker_id, policy.txn_ts});
+  return UnlockPage({PageLockMode::INTENTION_EXCLUSIVE, params.worker_id, params.txn_ts});
+}
+
+inline auto PageLockState::Guard::CanMergeInto(Guard &right, PageLockMergeParams params) -> bool {
+  return owner_.page_lock_.CanMergeInto(right.owner_.page_lock_, params);
 }
 
 inline auto PageLockState::Guard::Release(std::span<const u8> key,
-                                          LockReleaseParams params) -> std::vector<wid_t> {
+                                          const LockPolicyParams &params) -> std::vector<wid_t> {
   auto workers_to_wake = TryRelease(key, params);
   Ensure(workers_to_wake.has_value());
   return std::move(workers_to_wake).value();

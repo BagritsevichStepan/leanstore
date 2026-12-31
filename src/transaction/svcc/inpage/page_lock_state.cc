@@ -5,13 +5,13 @@
 namespace leanstore::transaction::svcc::inpage {
 
 auto PageLockState::Guard::TryRelease(std::span<const u8> key,
-                                      LockReleaseParams params) -> std::optional<std::vector<wid_t>> {
+                                      const LockPolicyParams &params) -> std::optional<std::vector<wid_t>> {
   auto workers_to_wake = lock_table.TryRelease(key, params);
   if (!workers_to_wake.has_value()) {
     return std::nullopt;
   }
 
-  const auto page_workers_to_wake = UnlockPageIntention(params.policy);
+  const auto page_workers_to_wake = UnlockPageIntention(params);
   workers_to_wake->insert(workers_to_wake->end(), page_workers_to_wake.begin(), page_workers_to_wake.end());
 
   return workers_to_wake;
@@ -20,12 +20,6 @@ auto PageLockState::Guard::TryRelease(std::span<const u8> key,
 auto PageLockState::Guard::SplitInto(timestamp_t txn_ts, bool holds_shared, Guard &right,
                                      std::span<const u8> separator,
                                      const ComparisonLambda &cmp) -> std::vector<wid_t> {
-  if (!IsHierarchicalLocking()) {
-    lock_table.MoveLocksAboveInto(
-      separator, cmp, right.lock_table, [](const auto &) {}, [](const auto &) {});
-    return {};
-  }
-
   auto &left_lock = owner_.page_lock_;
   auto &right_lock = right.owner_.page_lock_;
 
@@ -44,27 +38,8 @@ auto PageLockState::Guard::SplitInto(timestamp_t txn_ts, bool holds_shared, Guar
   return workers_to_wake;
 }
 
-auto PageLockState::Guard::CanMergeInto(Guard &right, PageLockMergeParams params,
-                                        std::span<const u8> left_upper_fence,
-                                        bool left_upper_fence_is_existing_key) -> bool {
-  if (IsHierarchicalLocking()) {
-    return owner_.page_lock_.CanMergeInto(right.owner_.page_lock_, params);
-  }
-
-  if (left_upper_fence_is_existing_key) {
-    return true;
-  }
-
-  return lock_table.IsRangeLockFree(left_upper_fence);
-}
-
 auto PageLockState::Guard::MergeInto(Guard &right) -> std::vector<wid_t> {
   lock_table.MergeInto(right.lock_table);
-
-  if (!IsHierarchicalLocking()) {
-    return {};
-  }
-
   return owner_.page_lock_.MergeInto(right.owner_.page_lock_);
 }
 

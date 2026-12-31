@@ -110,10 +110,8 @@ template <class LockState>
 void HierarchicalLock::AddIntentionsOfKeyLock(const LockState &key_lock) {
   if constexpr (std::is_same_v<LockState, NoWaitLockState>) {
     no_wait_.AddIntentionsOfKeyLock(key_lock);
-  } else if constexpr (std::is_same_v<LockState, WaitDieLockState>) {
-    wait_die_.AddIntentionsOfKeyLock(key_lock);
   } else {
-    UnreachableCode();
+    wait_die_.AddIntentionsOfKeyLock(key_lock);
   }
 }
 

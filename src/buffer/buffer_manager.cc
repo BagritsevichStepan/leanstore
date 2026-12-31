@@ -10,7 +10,6 @@
 #include "recovery/log_manager.h"
 #include "storage/aio.h"
 #include "storage/blob/blob_state.h"
-#include "transaction/cc_mode.h"
 #include "transaction/svcc/inpage/evicted_lock_store.h"
 
 #include "cpptrace/cpptrace.hpp"
@@ -114,7 +113,7 @@ BufferManager::~BufferManager() {
  *
  * - Main buffer manager (virtual_size_ + system pages + PAGE_SIZE):
  *  + bm:   the buffer pool manager (vmcache)
- *  + sys:  the system pages (SVCC in-page locking only), pids [virtual_cnt_, virtual_cnt_ + system_virtual_cnt_)
+ *  + sys:  the system pages, pids [virtual_cnt_, virtual_cnt_ + system_virtual_cnt_)
  *  + exp:  extra page, to prevent segfaults during optimistic reads
  *
  * - Extent buffer manager for extent accesses/alloc
@@ -161,11 +160,9 @@ void BufferManager::Construction() {
   area_ = std::make_unique<AliasingArea>(alias_size_, virtual_size_, &mem_[total_virtual_cnt_ + 1]);
   Ensure(page_state_ != MAP_FAILED && frame_ != MAP_FAILED);
 
-  // SVCC in-page locking: the system pages follow the database pages, with their own memory budget
-  if (system_virtual_cnt_ > 0) {
-    system_pool_ = std::make_unique<SystemPagePool>(*this, virtual_cnt_, system_virtual_cnt_);
-    evicted_locks_ = std::make_unique<transaction::svcc::inpage::EvictedLockStore>(this);
-  }
+  // The system pages follow the database pages, with their own memory budget
+  system_pool_ = std::make_unique<SystemPagePool>(*this, virtual_cnt_, system_virtual_cnt_);
+  evicted_locks_ = std::make_unique<transaction::svcc::inpage::EvictedLockStore>(this);
 
   // Statistics and summary
   physical_used_cnt_ = 0;
@@ -260,11 +257,11 @@ auto BufferManager::EvictedLocks() -> transaction::svcc::inpage::EvictedLockStor
 }
 
 auto BufferManager::IsSystemPage(pageid_t page_id) -> bool {
-  return system_pool_ != nullptr && system_pool_->Contains(page_id);
+  return system_pool_->Contains(page_id);
 }
 
 void BufferManager::InitLockState(pageid_t page_id) {
-  if (!transaction::IsSvccInPageLock() || IsSystemPage(page_id)) {
+  if (IsSystemPage(page_id)) {
     return;
   }
 
@@ -305,7 +302,6 @@ void BufferManager::EnsureFreePages() {
  */
 auto BufferManager::AllocPage(bool system) -> storage::Page * {
   if (system) {
-    Ensure(system_pool_ != nullptr);
     return ToPtr(system_pool_->AllocPage());
   }
 
@@ -361,9 +357,7 @@ void BufferManager::EvictAllPages() {
     Evict();
   }
 
-  if (system_pool_ != nullptr) {
-    system_pool_->EvictAll();
-  }
+  system_pool_->EvictAll();
 }
 
 void BufferManager::Evict() {
@@ -449,7 +443,17 @@ void BufferManager::Evict() {
   std::erase_if(to_evict, [&](pageid_t pid) {
     sync::PageState &ps = GetPageState(pid);
     u64 v               = ps.StateAndVersion();
-    return (sync::PageState::LockState(v) != sync::PageState::MARKED) || !ps.TryLockExclusive(v);
+    if (sync::PageState::LockState(v) != sync::PageState::MARKED || !ps.TryLockExclusive(v)) {
+      return true;
+    }
+
+    // The page was modified after it was picked as clean: evicting it now would lose the change
+    if (!IsExtent(pid) && PageIsDirty(pid)) {
+      ps.UnlockExclusive();
+      return true;
+    }
+
+    return false;
   });
 
   // 3. try to upgrade lock for dirty page candidates

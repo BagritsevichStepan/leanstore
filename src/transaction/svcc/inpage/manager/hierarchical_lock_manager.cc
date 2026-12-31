@@ -4,25 +4,13 @@
 #include "transaction/svcc/inpage/lockable_page.h"
 #include "transaction/transaction.h"
 
+#include <cstring>
 #include <type_traits>
 
 namespace leanstore::transaction::svcc::inpage {
 
-auto HierarchicalLockManager::TryLock(const LockableTuple *key, const LockablePage &page,
-                                      const LockAcquisitionParams &params,
-                                      std::span<const u8> undo_payload) -> bool {
-  Ensure(params.scope.Count() == 1);
-
-  if (params.scope.CoversRange()) {
-    return TryLockPage(page, params.policy);
-  }
-
-  return params.policy.exclusive ? TryLockKeyExclusive(key, page, params, undo_payload)
-                                 : TryLockKeyShared(key, page, params);
-}
-
-auto HierarchicalLockManager::TryLockPage(const LockablePage &page, const LockPolicyParams &policy) -> bool {
-  Ensure(!policy.exclusive);
+auto HierarchicalLockManager::TryLockPage(const LockablePage &page, const LockPolicyParams &params) -> bool {
+  Ensure(!params.exclusive);
 
   const auto page_id = page.GetPageId();
 
@@ -31,7 +19,7 @@ auto HierarchicalLockManager::TryLockPage(const LockablePage &page, const LockPo
     return true;
   }
 
-  if (!TryLockPageWithRetries(page, {PageLockMode::SHARED, policy.worker_id, policy.txn_ts}).has_value()) {
+  if (!TryLockPageWithRetries(page, {PageLockMode::SHARED, params.worker_id, params.txn_ts}).has_value()) {
     return false;
   }
 
@@ -40,7 +28,7 @@ auto HierarchicalLockManager::TryLockPage(const LockablePage &page, const LockPo
 }
 
 auto HierarchicalLockManager::TryLockKeyShared(const LockableTuple *key, const LockablePage &page,
-                                               const LockAcquisitionParams &params) -> bool {
+                                               const LockPolicyParams &params) -> bool {
   const auto page_id = page.GetPageId();
 
   auto &state = GetWorkerLocalState();
@@ -65,14 +53,14 @@ auto HierarchicalLockManager::TryLockKeyShared(const LockableTuple *key, const L
     return true;
   }
 
-  const auto status = page.TryLock().lock_table.TryAcquire({key->key, key->key_len}, params, LockScope()).status;
+  const auto status = page.TryLock().lock_table.TryAcquire({key->key, key->key_len}, params, false);
 
   if (status == LockAcquisitionStatus::ABORT) {
     return false;
   }
 
   if (status == LockAcquisitionStatus::MUST_WAIT) {
-    WaitUntilGranted(params.policy.worker_id);
+    WaitUntilGranted(params.worker_id);
   }
 
   read_locks.emplace_with_hash(hash, CopyTuple(*key, state.arena), page_id);
@@ -80,7 +68,7 @@ auto HierarchicalLockManager::TryLockKeyShared(const LockableTuple *key, const L
 }
 
 auto HierarchicalLockManager::TryLockKeyExclusive(const LockableTuple *key, const LockablePage &page,
-                                                  const LockAcquisitionParams &params,
+                                                  const LockPolicyParams &params,
                                                   std::span<const u8> undo_payload) -> bool {
   const auto page_id = page.GetPageId();
 
@@ -110,8 +98,8 @@ auto HierarchicalLockManager::TryLockKeyExclusive(const LockableTuple *key, cons
   const bool holds_page_lock = state.held_page_locks.contains(page_id);
 
   const auto undo_payload_copy = state.arena.Copy(undo_payload);
-  const auto worker_id = params.policy.worker_id;
-  const auto txn_ts = params.policy.txn_ts;
+  const auto worker_id = params.worker_id;
+  const auto txn_ts = params.txn_ts;
 
   LockAcquisitionStatus status;
   std::vector<wid_t> workers_to_wake;
@@ -123,7 +111,7 @@ auto HierarchicalLockManager::TryLockKeyExclusive(const LockableTuple *key, cons
       return false;
     }
 
-    status = page_guard->lock_table.TryAcquire({key->key, key->key_len}, params, LockScope(holds_shared, false)).status;
+    status = page_guard->lock_table.TryAcquire({key->key, key->key_len}, params, holds_shared);
 
     if (status == LockAcquisitionStatus::ABORT) {
       workers_to_wake = page_guard->UnlockPage({PageLockMode::INTENTION_EXCLUSIVE, worker_id, txn_ts});
@@ -173,6 +161,19 @@ auto HierarchicalLockManager::TryLockPageWithRetries(const LockablePage &page, c
   return std::nullopt;
 }
 
+void HierarchicalLockManager::WaitUntilGranted(wid_t worker_id) {
+  waiter_slots_.Wait(worker_id);
+}
+
+auto HierarchicalLockManager::CopyTuple(const LockableTuple &tuple, detail::TxnArena &arena) -> const LockableTuple * {
+  auto copy = reinterpret_cast<LockableTuple *>(arena.Allocate(sizeof(LockableTuple) + tuple.key_len,
+                                                               alignof(LockableTuple)));
+  copy->tree_id = tuple.tree_id;
+  copy->key_len = tuple.key_len;
+  std::memcpy(copy->key, tuple.key, tuple.key_len);
+  return copy;
+}
+
 void HierarchicalLockManager::ReleaseAllLocks(timestamp_t txn_ts, wid_t worker_id, const UndoFn &undo_cb,
                                               const ReleaseLockFn &release_lock_cb) {
   auto &state = GetWorkerLocalState();
@@ -186,11 +187,11 @@ void HierarchicalLockManager::ReleaseAllLocks(timestamp_t txn_ts, wid_t worker_i
   }
 
   for (const auto &[key, page_hint] : read_locks) {
-    WakeWaiters(release_lock_cb(key, page_hint, {{worker_id, txn_ts, false}, LockScope(true, false)}));
+    WakeWaiters(release_lock_cb(key, page_hint, {worker_id, txn_ts, false}));
   }
 
   for (const auto &[key, write_lock] : write_locks) {
-    WakeWaiters(release_lock_cb(key, write_lock.page_hint, {{worker_id, txn_ts, true}, LockScope(true, false)}));
+    WakeWaiters(release_lock_cb(key, write_lock.page_hint, {worker_id, txn_ts, true}));
   }
 
   auto *buffer = Transaction::active_txn.BufferPool();

@@ -132,8 +132,6 @@ auto main(int argc, char **argv) -> int {
   ::testing::InitGoogleTest(&argc, argv);
   FLAGS_worker_count = 4;
   FLAGS_wal_enable = false;
-  FLAGS_txn_mvcc = false;
-  FLAGS_txn_lock_inpage = true;
   FLAGS_wal_enable_recovery = false;
   FLAGS_bm_system_physical_mb = 1;
 

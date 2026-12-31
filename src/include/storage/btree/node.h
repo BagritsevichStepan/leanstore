@@ -54,25 +54,12 @@ namespace leanstore::storage {
 **
 **      full_key = node.prefix || key_suffix
 **
-**  Timestamp (optional):
-**  If KV_HAS_TIMESTAMP(node) (defined in node.cc) evaluates to true, a 64-bit timestamp
-**  is stored between the key suffix and the payload.
-**  Otherwise, the timestamp field is omitted and the payload follows the key suffix directly.
-**
-**  Visualization of record layouts
-**  Without timestamp:
+**  Visualization of the record layout:
 **
 **      |<--- key_len - prefix_len --->|<--- payload_len -->|
 **      |------------------------------|--------------------|
 **      |          key_suffix          |      payload       |
 **      |------------------------------|--------------------|
-**
-**  With timestamp:
-**
-**      |<--- key_len - prefix_len --->|<---8 bytes--->|<--- payload_len -->|
-**      |------------------------------|---------------|--------------------|
-**      |          key_suffix          |    ts (u64)   |      payload       |
-**      |------------------------------|---------------|--------------------|
 */
 
 // -------------------------------------------------------------------------------------
@@ -178,13 +165,9 @@ class alignas(PAGE_SIZE) BTreeNodeImpl : public PageHeader {
 
   // Get data utilities
   auto GetKey(leng_t slot_id) -> u8 *;  // NOTE: this won't return the prefix
-  auto GetTimestamp(leng_t slot_id) -> timestamp_t;
   auto GetPayload(leng_t slot_id) -> std::span<u8>;
   auto GetChild(leng_t slot_id) -> pageid_t;
   void GetSeparatorKey(u8 *out_separator_key, const SeparatorInfo &info);
-  auto GetFullKeyOrUpperFenceLength(leng_t pos) -> u32;
-  void GetFullKeyOrUpperFence(leng_t pos, u32 key_len, u8 *out_key);
-  auto IsKeyEqualToUpperFence(leng_t pos) -> bool;
 
   // Hint utilities
   void MakeHint();
@@ -199,9 +182,8 @@ class alignas(PAGE_SIZE) BTreeNodeImpl : public PageHeader {
   void StoreRecordData(leng_t slot_id, std::span<u8> key, std::span<const u8> payload);
   void StoreRecordDataWithoutPrefix(leng_t slot_id, std::span<u8> key, std::span<const u8> payload);
   auto InsertKeyValue(std::span<u8> key, std::span<const u8> payload, const ComparisonLambda &cmp) -> leng_t;
-  auto RemoveSlot(leng_t slot_id, bool soft_delete) -> bool;
+  auto RemoveSlot(leng_t slot_id) -> bool;
   auto RemoveKey(std::span<u8> key, const ComparisonLambda &cmp) -> bool;
-  void UpdateTimestamp(leng_t slot_id, timestamp_t commit_ts);
 
   // Clone utilities
   static void CopyNodeContent(BTreeNodeImpl *dst, BTreeNodeImpl *src);
@@ -210,7 +192,6 @@ class alignas(PAGE_SIZE) BTreeNodeImpl : public PageHeader {
 
   // Split/Merge utilities
   auto FindSeparator(const ComparisonLambda &cmp) -> SeparatorInfo;
-  auto GetFullSeparator(leng_t slot) -> SeparatorInfo;
   void InsertSeparator(std::span<u8> separator, pageid_t left_pid, pageid_t right_pid, const ComparisonLambda &cmp);
   void SplitNode(BTreeNodeImpl *parent, BTreeNodeImpl *node_right, pageid_t left_pid, pageid_t right_pid,
                  leng_t separator_slot, std::span<u8> sep_key, const ComparisonLambda &cmp);

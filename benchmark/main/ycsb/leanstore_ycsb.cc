@@ -53,7 +53,7 @@ auto main(int argc, char **argv) -> int {
 
   // YCSB loader
   if (!FLAGS_wal_enable_recovery) {
-    const std::string load_isolation_level = FLAGS_txn_lock_inpage ? "ru" : FLAGS_txn_default_isolation_level;
+    const std::string load_isolation_level = "ru";
     std::atomic<UInteger> w_id_loader = 0;
     tbb::parallel_for(tbb::blocked_range<Integer>(1, FLAGS_ycsb_record_count + 1),
                       [&](const tbb::blocked_range<Integer> &range) {

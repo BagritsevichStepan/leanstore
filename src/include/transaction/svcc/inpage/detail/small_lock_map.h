@@ -34,8 +34,6 @@ class SmallLockMap {
   template <class Fn>
   void UpdateOrInsert(std::span<const u8> key, Fn &&fn);
 
-  auto Find(std::span<const u8> key) const -> const LockState *;
-
   /* Moves the locks for which must_move(key, lock) returns true */
   template <class Predicate>
   void MoveInto(SmallLockMap &other, Predicate &&must_move);
@@ -148,17 +146,6 @@ void SmallLockMap<LockState, InlineCount>::UpdateOrInsert(std::span<const u8> ke
   });
 
   UpdateInHashMap(it, fn);
-}
-
-template <class LockState, size_t InlineCount>
-auto SmallLockMap<LockState, InlineCount>::Find(std::span<const u8> key) const -> const LockState * {
-  if (!UsesHashMap()) {
-    const auto index = FindInline(key);
-    return (index < inline_count_) ? &inline_entries_[index].lock : nullptr;
-  }
-
-  const auto it = map_.find(key);
-  return (it != map_.end()) ? &it->second : nullptr;
 }
 
 template <class LockState, size_t InlineCount>

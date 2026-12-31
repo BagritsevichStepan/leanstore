@@ -4,9 +4,7 @@
 #include "common/typedefs.h"
 #include "leanstore/kv_interface.h"
 #include "transaction/svcc/inpage/detail/variant_lock_map.h"
-#include "transaction/svcc/inpage/lock_granularity.h"
 #include "transaction/svcc/inpage/lock_policy.h"
-#include "transaction/svcc/inpage/lock_state/next_key_lock_state.h"
 
 #include <algorithm>
 #include <optional>
@@ -22,12 +20,12 @@ namespace leanstore::transaction::svcc::inpage {
  */
 class PageLockTable {
  public:
-  /* Acquires the asked components of the lock of key, created if absent */
-  auto TryAcquire(std::span<const u8> key, const LockAcquisitionParams &params, LockScope upgrade_scope)
-    -> LockAcquisitionResult;
+  /* Acquires the lock of key, created if absent */
+  auto TryAcquire(std::span<const u8> key, const LockPolicyParams &params, bool holds_shared)
+    -> LockAcquisitionStatus;
 
-  /* Releases the components of scope of the lock of key, if it is in the table. Nullopt if key is absent */
-  auto TryRelease(std::span<const u8> key, LockReleaseParams params) -> std::optional<std::vector<wid_t>>;
+  /* Releases the lock of key, if it is in the table. Nullopt if key is absent */
+  auto TryRelease(std::span<const u8> key, const LockPolicyParams &params) -> std::optional<std::vector<wid_t>>;
 
   /* Leaf split: hand the locks of every key > separator over to the new right sibling */
   template <class LeftFn, class RightFn>
@@ -42,9 +40,6 @@ class PageLockTable {
   void ForEachHeldLock(Fn &&fn) const;
   /* Used when restoring locks from the EvictedLockStore */
   void InsertRawBytesLock(std::span<const u8> key, std::span<const u8> lock_raw_bytes);
-
-  /* Whether nobody holds for the range of the lock of key */
-  auto IsRangeLockFree(std::span<const u8> key) const -> bool;
 
   auto IsEmpty() const -> bool;
   void Clear();
@@ -61,7 +56,7 @@ void PageLockTable::MoveLocksAboveInto(std::span<const u8> separator, const Comp
                                       PageLockTable &right, LeftFn &&on_left, RightFn &&on_right) {
   locks_.VisitWith(right.locks_, [&](auto &locks, auto &right_locks) {
     locks.MoveInto(right_locks, [&](std::span<const u8> key, const auto &lock) {
-      if (key.empty() || CompareKeys(key, separator, cmp) > 0) {
+      if (CompareKeys(key, separator, cmp) > 0) {
         on_right(lock);
         return true;
       }
@@ -95,19 +90,6 @@ inline void PageLockTable::InsertRawBytesLock(std::span<const u8> key, std::span
     LockState lock = LockState::FromRawBytes(lock_raw_bytes);
     Ensure(!lock.IsFree());
     locks.Insert(key, std::move(lock));
-  });
-}
-
-inline auto PageLockTable::IsRangeLockFree(std::span<const u8> key) const -> bool {
-  return locks_.Visit([&](const auto &locks) {
-    using LockState = typename std::decay_t<decltype(locks)>::LockStateType;
-
-    if constexpr (IS_NEXT_KEY_LOCK_STATE<LockState>) {
-      const auto *lock = locks.Find(key);
-      return lock == nullptr || lock->IsRangeLockFree();
-    }
-
-    return false;
   });
 }
 

@@ -155,7 +155,7 @@ class BufferManager {
   u64 extent_virtual_size_; /* Total size of the extent buffer manager, similar to virtual_size_ */
   u64 extent_virtual_cnt_;  /* Total page cnt of the extent buffer manager, similar to virtual_cnt_ */
 
-  u64 system_virtual_cnt_;  /* Total page cnt of the system pages, 0 in the other modes */
+  u64 system_virtual_cnt_;  /* Total page cnt of the system pages */
 
   u64 total_virtual_cnt_;  /* Page cnt of the main, the system and the extent pages */
 
