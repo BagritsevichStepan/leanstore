@@ -116,35 +116,44 @@ auto BTree::TryLockRead(OptimisticGuard<BTreeNode> &node, std::span<u8> key, len
     return true;
   }
 
-  if (HasLockConflict(node, key, pos, false)) {
+  auto *held_lock = GetHeldLock(key);
+  if (node->GetTupleHeader(pos).key_lock.HasConflict(held_lock->mode, false)) {
     return false;
   }
 
   SharedGuard<BTreeNode> node_latched(node);
-  const bool is_locked = TM::active_txn.InlineLockManager()->TryLockShared(metadata_slotid_, node_latched, pos);
+  const bool is_locked = TM::active_txn.InlineLockManager()->TryLockShared(*held_lock, node_latched, pos);
   buffer_->MarkModified(node_latched.PageID());
 
   return is_locked;
 }
 
-auto BTree::TryLockExclusive(ExclusiveGuard<BTreeNode> &node, leng_t pos) -> bool {
-  return !NeedsLocks() || TM::active_txn.InlineLockManager()->TryLockExclusive(metadata_slotid_, node, pos);
+auto BTree::GetHeldLock(std::span<u8> key) -> HeldLock * {
+  return NeedsLocks() ? &TM::active_txn.InlineLockManager()->GetHeldLock(metadata_slotid_, key) : nullptr;
 }
 
-auto BTree::TryLockExclusiveEarly(OptimisticGuard<BTreeNode> &node, std::span<u8> key, leng_t pos) -> bool {
-  if (HasLockConflict(node, key, pos, true)) {
+auto BTree::TryLockExclusive(ExclusiveGuard<BTreeNode> &node, leng_t pos, HeldLock *held_lock) -> bool {
+  return held_lock == nullptr || TM::active_txn.InlineLockManager()->TryLockExclusive(*held_lock, node, pos);
+}
+
+auto BTree::TryLockExclusiveEarly(OptimisticGuard<BTreeNode> &node, leng_t pos, HeldLock *held_lock) -> bool {
+  if (held_lock == nullptr) {
+    return true;
+  }
+
+  if (node->GetTupleHeader(pos).key_lock.HasConflict(held_lock->mode, true)) {
     return false;
   }
 
   const u64 page_state = buffer_->GetPageState(node.PageID()).StateAndVersion().load();
   const u64 readers = sync::PageState::LockState(page_state);
   const bool has_readers = readers > sync::PageState::UNLOCKED && readers <= sync::PageState::MAX_SHARED;
-  if (!NeedsLocks() || !has_readers) {
+  if (!has_readers) {
     return true;
   }
 
   SharedGuard<BTreeNode> node_latched(node);
-  const bool is_locked = TM::active_txn.InlineLockManager()->TryLockExclusive(metadata_slotid_, node_latched, pos);
+  const bool is_locked = TM::active_txn.InlineLockManager()->TryLockExclusive(*held_lock, node_latched, pos);
   buffer_->MarkModified(node_latched.PageID());
 
   return is_locked;
@@ -157,11 +166,6 @@ auto BTree::IsLockedByOther(OptimisticGuard<BTreeNode> &node, leng_t pos) -> boo
 
   SharedGuard<BTreeNode> node_latched(node);
   return TM::active_txn.InlineLockManager()->IsLockedByOther(metadata_slotid_, node_latched, pos);
-}
-
-auto BTree::HasLockConflict(OptimisticGuard<BTreeNode> &node, std::span<u8> key, leng_t pos, bool exclusive) -> bool {
-  return NeedsLocks() && TM::active_txn.InlineLockManager()->HasConflict(
-                           metadata_slotid_, key, node->GetTupleHeader(pos).key_lock, exclusive);
 }
 
 void BTree::LockLeaf(pageid_t leaf_id) {
@@ -407,6 +411,8 @@ auto BTree::InsertIntoLeaf(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<B
     return OpResult::ABORT_TX;
   }
 
+  auto *held_lock = needs_locks ? GetHeldLock(key) : nullptr;
+
   /* Leaf node has enough space -> only latch leaf node */
   auto defer_log = DeferLog<BTreeNode>(); /* Alternative WAL cycle - automatically append log when the scope ends */
   {
@@ -420,7 +426,7 @@ auto BTree::InsertIntoLeaf(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<B
     node_locked->InsertKeyValue(key, payload, cmp_lambda_);
 
     if (needs_locks) {
-      lock_manager->LockInserted(metadata_slotid_, node_locked, pos);
+      lock_manager->LockInserted(*held_lock, node_locked, pos);
     }
 
     if (FLAGS_wal_enable) { defer_log.Construct<WALInsert>(node_locked, key, payload); }
@@ -439,7 +445,8 @@ auto BTree::UpdateLeafEntry(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<
     return OpResult::NEED_SPLIT;
   }
 
-  if (!skip_locking && !TryLockExclusiveEarly(node, key, slot_id)) {
+  auto *held_lock = skip_locking ? nullptr : GetHeldLock(key);
+  if (!TryLockExclusiveEarly(node, slot_id, held_lock)) {
     return OpResult::ABORT_TX;
   }
 
@@ -447,7 +454,7 @@ auto BTree::UpdateLeafEntry(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<
   ExclusiveGuard<BTreeNode> node_locked(std::move(node));
   parent.ValidateOrRestart();
 
-  if (!skip_locking && !TryLockExclusive(node_locked, slot_id)) {
+  if (!TryLockExclusive(node_locked, slot_id, held_lock)) {
     return OpResult::ABORT_TX;
   }
 
@@ -574,13 +581,14 @@ auto BTree::Remove(std::span<u8> key) -> OpResult {
         return TryLockRead(node, key, slot_id, found) ? OpResult::NOT_FOUND : OpResult::ABORT_TX;
       }
 
-      if (!TryLockExclusiveEarly(node, key, slot_id)) {
+      auto *held_lock = GetHeldLock(key);
+      if (!TryLockExclusiveEarly(node, slot_id, held_lock)) {
         return OpResult::ABORT_TX;
       }
 
       ExclusiveGuard<BTreeNode> node_locked(std::move(node));
 
-      if (!TryLockExclusive(node_locked, slot_id)) {
+      if (!TryLockExclusive(node_locked, slot_id, held_lock)) {
         return OpResult::ABORT_TX;
       }
 
@@ -704,7 +712,8 @@ auto BTree::UpdateInPlace(std::span<u8> key, const ModifyPayloadFunc &func, Fixe
         return TryLockRead(node, key, pos, found) ? OpResult::NOT_FOUND : OpResult::ABORT_TX;
       }
 
-      if (!TryLockExclusiveEarly(node, key, pos)) {
+      auto *held_lock = GetHeldLock(key);
+      if (!TryLockExclusiveEarly(node, pos, held_lock)) {
         return OpResult::ABORT_TX;
       }
 
@@ -713,7 +722,7 @@ auto BTree::UpdateInPlace(std::span<u8> key, const ModifyPayloadFunc &func, Fixe
       {
         ExclusiveGuard<BTreeNode> node_locked(std::move(node));
 
-        if (!TryLockExclusive(node_locked, pos)) {
+        if (!TryLockExclusive(node_locked, pos, held_lock)) {
           return OpResult::ABORT_TX;
         }
 

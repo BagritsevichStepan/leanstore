@@ -40,13 +40,25 @@ void ClearHeld(Held &held) {
 
 InlineLockManager::InlineLockManager(buffer::BufferManager *buffer) : buffer_(buffer) {}
 
-auto InlineLockManager::TryLockShared(leng_t tree_id, Leaf &leaf, leng_t pos) -> bool {
-  auto &held_lock = GetHeldLock(tree_id, leaf, pos);
+auto InlineLockManager::GetHeldLock(leng_t tree_id, std::span<const u8> key) -> HeldLock & {
+  LOCKABLE_TUPLE_STACK(tuple, key, tree_id);
+
+  auto &state = GetWorkerLocalState();
+  auto held_key_it = state.held_keys.lazy_emplace(tuple, [&](const auto &constructor) {
+    constructor(CopyTuple(*tuple, state.arena), HeldLock());
+  });
+  return held_key_it->second;
+}
+
+auto InlineLockManager::TryLockShared(HeldLock &held_lock, Leaf &leaf, leng_t pos) -> bool {
+  held_lock.page_hint = leaf.PageID();
+  held_lock.slot_hint = pos;
   return leaf->GetTupleHeader(pos).key_lock.TryLockShared(held_lock.mode);
 }
 
-auto InlineLockManager::TryLockExclusive(leng_t tree_id, Leaf &leaf, leng_t pos) -> bool {
-  auto &held_lock = GetHeldLock(tree_id, leaf, pos);
+auto InlineLockManager::TryLockExclusive(HeldLock &held_lock, Leaf &leaf, leng_t pos) -> bool {
+  held_lock.page_hint = leaf.PageID();
+  held_lock.slot_hint = pos;
 
   if (held_lock.has_undo) {
     return true;
@@ -75,19 +87,6 @@ auto InlineLockManager::IsLockedByOther(leng_t tree_id, Leaf &leaf, leng_t pos) 
   return held_key_it == held_keys.end() || held_key_it->second.mode != InlineLock::Mode::EXCLUSIVE;
 }
 
-auto InlineLockManager::HasConflict(leng_t tree_id, std::span<const u8> key, const InlineLock &key_lock,
-                                    bool exclusive) -> bool {
-  if (!key_lock.HasConflict(InlineLock::Mode::NONE, exclusive)) {
-    return false;
-  }
-
-  LOCKABLE_TUPLE_STACK(tuple, key, tree_id);
-
-  const auto &held_keys = GetWorkerLocalState().held_keys;
-  const auto held_key_it = held_keys.find(tuple);
-  return held_key_it == held_keys.end() || key_lock.HasConflict(held_key_it->second.mode, exclusive);
-}
-
 void InlineLockManager::LockAbsentKey(leng_t tree_id, std::span<const u8> key) {
   const u32 index = GetAbsentKeyIndex(tree_id, key);
   if (GetWorkerLocalState().held_absent_keys.insert(index).second) {
@@ -104,8 +103,9 @@ auto InlineLockManager::CanInsert(pageid_t leaf_id, u32 absent_key_index) -> boo
   return readers == 0 || (readers == 1 && GetWorkerLocalState().held_absent_keys.contains(absent_key_index));
 }
 
-void InlineLockManager::LockInserted(leng_t tree_id, Leaf &leaf, leng_t pos) {
-  auto &held_lock = GetHeldLock(tree_id, leaf, pos);
+void InlineLockManager::LockInserted(HeldLock &held_lock, Leaf &leaf, leng_t pos) {
+  held_lock.page_hint = leaf.PageID();
+  held_lock.slot_hint = pos;
   leaf->GetTupleHeader(pos).key_lock.TryLockExclusive(held_lock.mode);
   held_lock.has_undo = true;
   held_lock.is_inserted = true;
@@ -171,20 +171,6 @@ auto InlineLockManager::EmptyLocalSet() -> bool {
 
 auto InlineLockManager::GetWorkerLocalState() -> WorkerLocalState & {
   return local_states_[LeanStore::worker_thread_id];
-}
-
-auto InlineLockManager::GetHeldLock(leng_t tree_id, Leaf &leaf, leng_t pos) -> HeldLock & {
-  LOCKABLE_TUPLE_STACK_RESERVE(key, leaf->GetFullKeyLength(pos), tree_id);
-  leaf->GetFullKey(pos, key->key);
-
-  auto &state = GetWorkerLocalState();
-  auto held_key_it = state.held_keys.lazy_emplace(key, [&](const auto &constructor) {
-    constructor(CopyTuple(*key, state.arena), HeldLock());
-  });
-
-  held_key_it->second.page_hint = leaf.PageID();
-  held_key_it->second.slot_hint = pos;
-  return held_key_it->second;
 }
 
 void InlineLockManager::ReleaseLeavesAndAbsentKeys() {
