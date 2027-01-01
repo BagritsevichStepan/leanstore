@@ -84,39 +84,33 @@ void OptimisticGuard<PageClass>::Init() {
 }
 
 template <class PageClass>
-auto OptimisticGuard<PageClass>::Validate() -> bool {
+void OptimisticGuard<PageClass>::ValidateOrRestart(bool auto_moved) {
   // it's possible that this guard has been moved, return
-  if (this->mode_ == GuardMode::MOVED) { return true; }
+  if (this->mode_ == GuardMode::MOVED) { return; }
   assert(this->mode_ == GuardMode::OPTIMISTIC);
+  // mark MOVED to prevent unnecessary 2nd validation
+  if (auto_moved) { this->mode_ = GuardMode::MOVED; }
 
   auto &ps             = this->buffer_->GetPageState(this->page_id_);
   auto current_version = ps.StateAndVersion().load();
   if (this->old_version_ == current_version) {
     // fast path - nothing changed
-    return true;
+    return;
   }
   // Same version, start checking
   if (PageState::Version(this->old_version_) == PageState::Version(current_version)) {
     auto state = PageState::LockState(current_version);
     // shared lock is ok
-    if (state <= PageState::MAX_SHARED) { return true; }
+    if (state <= PageState::MAX_SHARED) { return; }
     if (state == PageState::MARKED) {
       u64 unused;
       // MARKED clear successfully
-      if (ps.Unmark(current_version, unused)) { return true; }
+      if (ps.Unmark(current_version, unused)) { return; }
     }
   }
-  return false;
-}
-
-template <class PageClass>
-void OptimisticGuard<PageClass>::ValidateOrRestart(bool auto_moved) {
-  const bool is_valid = Validate();
-  // mark MOVED to prevent unnecessary 2nd validation
-  if (auto_moved) { this->mode_ = GuardMode::MOVED; }
   // The Optimistic check failed.
   // If none throws Optimistic Exception, then we throw it here
-  if (!is_valid && std::uncaught_exceptions() == 0) { throw RestartException(); }
+  if (std::uncaught_exceptions() == 0) { throw RestartException(); }
 }
 
 template class OptimisticGuard<storage::Page>;

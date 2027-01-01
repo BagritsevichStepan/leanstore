@@ -45,11 +45,6 @@ auto PageGuard<PageClass>::GSN() -> timestamp_t {
 }
 
 template <class PageClass>
-auto PageGuard<PageClass>::Validate() -> bool {
-  return true;
-}
-
-template <class PageClass>
 void PageGuard<PageClass>::ValidateOrRestart([[maybe_unused]] bool auto_moved) {}
 
 template <class PageClass>

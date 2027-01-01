@@ -41,8 +41,6 @@ class PageGuard {
   auto PageID() -> pageid_t;
   auto GSN() -> timestamp_t;
 
-  /* Returns false if the page may have changed since the guard was taken */
-  virtual auto Validate() -> bool;
   /* Throws RestartException if the page may have changed since the guard was taken, never waits */
   virtual void ValidateOrRestart(bool auto_moved = true);
 
