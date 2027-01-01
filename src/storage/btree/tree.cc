@@ -462,6 +462,14 @@ auto BTree::UpdateLeafEntry(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<
     return OpResult::ABORT_TX;
   }
 
+  if (skip_locking && payload.size() == curr_payload.size()) {
+    std::memcpy(node_locked->GetPayload(slot_id).data(), payload.data(), payload.size());
+    node_locked->GetTupleHeader(slot_id).is_deleted = false;
+
+    if (FLAGS_wal_enable) { GenerateWAL<ExclusiveGuard<BTreeNode>, WALAfterImage>(node_locked, key, payload); }
+    return OpResult::OK;
+  }
+
   // Log previous payload, trigger func utility if provided, and remove the entry
   if (FLAGS_wal_enable) {
     auto &entry   = node_locked.PrepareWalEntry<WALRemove>(0);
