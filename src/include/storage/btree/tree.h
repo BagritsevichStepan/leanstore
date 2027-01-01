@@ -64,7 +64,8 @@ class BTree : public KVInterface {
   auto FindLeafOptimistic(std::span<u8> key) -> sync::OptimisticGuard<BTreeNode>;
 
   auto NeedsLocks() const -> bool;
-  auto TryLockRead(sync::OptimisticGuard<BTreeNode> &node, std::span<u8> key, leng_t pos, bool found) -> bool;
+  auto TryLockRead(sync::OptimisticGuard<BTreeNode> &node, std::span<u8> key, leng_t pos, bool found,
+                   transaction::svcc::HeldLock *held_lock) -> bool;
   auto GetHeldLock(std::span<u8> key) -> transaction::svcc::HeldLock *;
   auto TryLockExclusive(sync::ExclusiveGuard<BTreeNode> &node, leng_t pos, transaction::svcc::HeldLock *held_lock)
     -> bool;
@@ -85,10 +86,11 @@ class BTree : public KVInterface {
 
   /* Insert/Update utilities */
   auto InsertIntoLeaf(sync::OptimisticGuard<BTreeNode> &parent, sync::OptimisticGuard<BTreeNode> &node,
-                      std::span<u8> key, std::span<const u8> payload) -> OpResult;
+                      std::span<u8> key, std::span<const u8> payload, transaction::svcc::HeldLock *held_lock,
+                      u32 absent_key_index) -> OpResult;
   auto UpdateLeafEntry(sync::OptimisticGuard<BTreeNode> &parent, sync::OptimisticGuard<BTreeNode> &node, u16 slot_id,
-                       std::span<u8> key, std::span<const u8> payload, const AccessPayloadFunc &func)
-    -> OpResult;
+                       std::span<u8> key, std::span<const u8> payload, const AccessPayloadFunc &func,
+                       transaction::svcc::HeldLock *held_lock) -> OpResult;
 
   /* Access record utility for scan */
   auto AccessRecord(sync::OptimisticGuard<BTreeNode> &node, u64 pos, const AccessRecordFunc &fn) -> OpResult;

@@ -106,8 +106,9 @@ auto BTree::NeedsLocks() const -> bool {
 }
 
 /* An absent key is only locked once the caller has validated the leaf, which the destructor of its guard does */
-auto BTree::TryLockRead(OptimisticGuard<BTreeNode> &node, std::span<u8> key, leng_t pos, bool found) -> bool {
-  if (!NeedsLocks()) {
+auto BTree::TryLockRead(OptimisticGuard<BTreeNode> &node, std::span<u8> key, leng_t pos, bool found,
+                        HeldLock *held_lock) -> bool {
+  if (held_lock == nullptr) {
     return true;
   }
 
@@ -116,7 +117,6 @@ auto BTree::TryLockRead(OptimisticGuard<BTreeNode> &node, std::span<u8> key, len
     return true;
   }
 
-  auto *held_lock = GetHeldLock(key);
   if (held_lock->mode != InlineLock::Mode::NONE) {
     return true;
   }
@@ -458,7 +458,7 @@ void BTree::EnsureUnderfullInnersForMerge(BTreeNode *to_merge, std::span<u8> rep
 }
 
 auto BTree::InsertIntoLeaf(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<BTreeNode> &node, std::span<u8> key,
-                           std::span<const u8> payload) -> OpResult {
+                           std::span<const u8> payload, HeldLock *held_lock, u32 absent_key_index) -> OpResult {
   if (!node->HasSpaceForKV(key.size(), payload.size())) {
     return OpResult::NEED_SPLIT;
   }
@@ -467,25 +467,22 @@ auto BTree::InsertIntoLeaf(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<B
   bool found;
   const leng_t pos = node->LowerBound(key, found, cmp_lambda_);
   if (found) {
-    if (!TryLockRead(node, key, pos, found)) {
+    if (!TryLockRead(node, key, pos, found, held_lock)) {
       return OpResult::ABORT_TX;
     }
 
     if (node->GetTupleHeader(pos).is_deleted) {
-      return UpdateLeafEntry(parent, node, pos, key, payload, {});
+      return UpdateLeafEntry(parent, node, pos, key, payload, {}, held_lock);
     }
 
     return OpResult::DUPLICATE;
   }
 
   auto *lock_manager = TM::active_txn.InlineLockManager();
-  const bool needs_locks = NeedsLocks();
-  const u32 absent_key_index = needs_locks ? lock_manager->GetAbsentKeyIndex(metadata_slotid_, key) : 0;
+  const bool needs_locks = held_lock != nullptr;
   if (needs_locks && !lock_manager->CanInsert(node.PageID(), absent_key_index)) {
     return OpResult::ABORT_TX;
   }
-
-  auto *held_lock = needs_locks ? GetHeldLock(key) : nullptr;
 
   /* Leaf node has enough space -> only latch leaf node */
   auto defer_log = DeferLog<BTreeNode>(); /* Alternative WAL cycle - automatically append log when the scope ends */
@@ -510,8 +507,8 @@ auto BTree::InsertIntoLeaf(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<B
 }
 
 auto BTree::UpdateLeafEntry(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<BTreeNode> &node, u16 slot_id,
-                            std::span<u8> key, std::span<const u8> payload, const AccessPayloadFunc &func)
-  -> OpResult {
+                            std::span<u8> key, std::span<const u8> payload, const AccessPayloadFunc &func,
+                            HeldLock *held_lock) -> OpResult {
   auto curr_payload = node->GetPayload(slot_id);
 
   if (payload.size() > curr_payload.size() &&
@@ -519,7 +516,6 @@ auto BTree::UpdateLeafEntry(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<
     return OpResult::NEED_SPLIT;
   }
 
-  auto *held_lock = GetHeldLock(key);
   if (!TryLockExclusiveEarly(node, slot_id, held_lock)) {
     return OpResult::ABORT_TX;
   }
@@ -553,13 +549,15 @@ auto BTree::UpdateLeafEntry(OptimisticGuard<BTreeNode> &parent, OptimisticGuard<
 
 // -------------------------------------------------------------------------------------
 auto BTree::LookUp(std::span<u8> key, const AccessPayloadFunc &read_cb) -> OpResult {
+  auto *held_lock = GetHeldLock(key);
+
   while (true) {
     try {
       OptimisticGuard<BTreeNode> node = FindLeafOptimistic(key);
 
       bool found;
       leng_t pos = node->LowerBound(key, found, cmp_lambda_);
-      if (!TryLockRead(node, key, pos, found)) {
+      if (!TryLockRead(node, key, pos, found, held_lock)) {
         return OpResult::ABORT_TX;
       }
 
@@ -578,12 +576,15 @@ auto BTree::LookUp(std::span<u8> key, const AccessPayloadFunc &read_cb) -> OpRes
 auto BTree::Insert(std::span<u8> key, std::span<const u8> payload) -> OpResult {
   assert((key.size() + payload.size()) <= BTreeNode::MAX_RECORD_SIZE);
 
+  auto *held_lock = GetHeldLock(key);
+  const u32 absent_key_index = TM::active_txn.InlineLockManager()->GetAbsentKeyIndex(metadata_slotid_, key);
+
   while (true) {
     try {
       auto [parent, node] = FindLeafOptimisticWithParent(key);
 
       // Found the leaf node to insert new data
-      auto op_ret = InsertIntoLeaf(parent, node, key, payload);
+      auto op_ret = InsertIntoLeaf(parent, node, key, payload, held_lock, absent_key_index);
       if (op_ret != OpResult::NEED_SPLIT) { return op_ret; }
 
       // The leaf node doesn't have enough space, we have to split it
@@ -604,6 +605,9 @@ auto BTree::Insert(std::span<u8> key, std::span<const u8> payload) -> OpResult {
 auto BTree::Upsert(std::span<u8> key, std::span<const u8> payload) -> OpResult {
   assert((key.size() + payload.size()) <= BTreeNode::MAX_RECORD_SIZE);
 
+  auto *held_lock = GetHeldLock(key);
+  const u32 absent_key_index = TM::active_txn.InlineLockManager()->GetAbsentKeyIndex(metadata_slotid_, key);
+
   while (true) {
     try {
       auto [parent, node] = FindLeafOptimisticWithParent(key);
@@ -613,11 +617,11 @@ auto BTree::Upsert(std::span<u8> key, std::span<const u8> payload) -> OpResult {
       auto slot_id = node->LowerBound(key, found, cmp_lambda_);
       if (!found) {
         // Try to insert the key-value
-        auto op_ret = InsertIntoLeaf(parent, node, key, payload);
+        auto op_ret = InsertIntoLeaf(parent, node, key, payload, held_lock, absent_key_index);
         if (op_ret == OpResult::DUPLICATE) { continue; }
         if (op_ret != OpResult::NEED_SPLIT) { return op_ret; }
       } else {
-        auto op_ret = UpdateLeafEntry(parent, node, slot_id, key, payload, {});
+        auto op_ret = UpdateLeafEntry(parent, node, slot_id, key, payload, {}, held_lock);
         if (op_ret != OpResult::NEED_SPLIT) { return op_ret; }
       }
 
@@ -644,6 +648,8 @@ auto BTree::Remove(std::span<u8> key) -> OpResult {
     return EraseRecord(key);
   }
 
+  auto *held_lock = GetHeldLock(key);
+
   while (true) {
     try {
       auto node = FindLeafOptimistic(key);
@@ -651,10 +657,9 @@ auto BTree::Remove(std::span<u8> key) -> OpResult {
       bool found;
       const leng_t slot_id = node->LowerBound(key, found, cmp_lambda_);
       if (!found || node->GetTupleHeader(slot_id).is_deleted) {
-        return TryLockRead(node, key, slot_id, found) ? OpResult::NOT_FOUND : OpResult::ABORT_TX;
+        return TryLockRead(node, key, slot_id, found, held_lock) ? OpResult::NOT_FOUND : OpResult::ABORT_TX;
       }
 
-      auto *held_lock = GetHeldLock(key);
       if (!TryLockExclusiveEarly(node, slot_id, held_lock)) {
         return OpResult::ABORT_TX;
       }
@@ -746,6 +751,8 @@ auto BTree::EraseRecord(std::span<u8> key) -> OpResult {
 auto BTree::Update(std::span<u8> key, std::span<const u8> payload, const AccessPayloadFunc &func) -> OpResult {
   assert((key.size() + payload.size()) <= BTreeNode::MAX_RECORD_SIZE);
 
+  auto *held_lock = GetHeldLock(key);
+
   while (true) {
     try {
       auto [parent, node] = FindLeafOptimisticWithParent(key);
@@ -754,11 +761,11 @@ auto BTree::Update(std::span<u8> key, std::span<const u8> payload, const AccessP
       bool found;
       auto slot_id = node->LowerBound(key, found, cmp_lambda_);
       if (!found || node->GetTupleHeader(slot_id).is_deleted) {
-        return TryLockRead(node, key, slot_id, found) ? OpResult::NOT_FOUND : OpResult::ABORT_TX;
+        return TryLockRead(node, key, slot_id, found, held_lock) ? OpResult::NOT_FOUND : OpResult::ABORT_TX;
       }
 
       // Try update
-      auto op_ret = UpdateLeafEntry(parent, node, slot_id, key, payload, func);
+      auto op_ret = UpdateLeafEntry(parent, node, slot_id, key, payload, func, held_lock);
       if (op_ret != OpResult::NEED_SPLIT) { return op_ret; }
 
       // The leaf node doesn't have enough space, we have to split it
@@ -776,16 +783,17 @@ auto BTree::Update(std::span<u8> key, std::span<const u8> payload, const AccessP
 }
 
 auto BTree::UpdateInPlace(std::span<u8> key, const ModifyPayloadFunc &func, FixedSizeDelta *delta) -> OpResult {
+  auto *held_lock = GetHeldLock(key);
+
   while (true) {
     try {
       auto node = FindLeafOptimistic(key);
       bool found;
       auto pos = node->LowerBound(key, found, cmp_lambda_);
       if (!found || node->GetTupleHeader(pos).is_deleted) {
-        return TryLockRead(node, key, pos, found) ? OpResult::NOT_FOUND : OpResult::ABORT_TX;
+        return TryLockRead(node, key, pos, found, held_lock) ? OpResult::NOT_FOUND : OpResult::ABORT_TX;
       }
 
-      auto *held_lock = GetHeldLock(key);
       if (!TryLockExclusiveEarly(node, pos, held_lock)) {
         return OpResult::ABORT_TX;
       }
