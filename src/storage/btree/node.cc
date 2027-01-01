@@ -92,17 +92,6 @@ void BTreeNodeImpl<NodeHeader>::GetSeparatorKey(u8 *out_separator_key, const Sep
 }
 
 template <class NodeHeader>
-auto BTreeNodeImpl<NodeHeader>::GetFullKeyLength(leng_t pos) -> u32 {
-  return static_cast<u32>(header.prefix_len) + slots[pos].key_length;
-}
-
-template <class NodeHeader>
-void BTreeNodeImpl<NodeHeader>::GetFullKey(leng_t pos, u8 *out_key) {
-  std::memcpy(out_key, GetPrefix(), header.prefix_len);
-  std::memcpy(out_key + header.prefix_len, GetKey(pos), slots[pos].key_length);
-}
-
-template <class NodeHeader>
 auto BTreeNodeImpl<NodeHeader>::IsKeyEqual(leng_t pos, std::span<const u8> key) -> bool {
   if (pos >= header.count) {
     return false;

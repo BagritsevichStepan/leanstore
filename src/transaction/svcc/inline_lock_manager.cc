@@ -74,16 +74,11 @@ auto InlineLockManager::TryLockExclusive(HeldLock &held_lock, Leaf &leaf, leng_t
   return true;
 }
 
-auto InlineLockManager::IsLockedByOther(leng_t tree_id, Leaf &leaf, leng_t pos) -> bool {
-  if (!leaf->GetTupleHeader(pos).key_lock.IsExclusive()) {
-    return false;
-  }
-
-  LOCKABLE_TUPLE_STACK_RESERVE(key, leaf->GetFullKeyLength(pos), tree_id);
-  leaf->GetFullKey(pos, key->key);
+auto InlineLockManager::IsLockedByOther(leng_t tree_id, std::span<const u8> key) -> bool {
+  LOCKABLE_TUPLE_STACK(tuple, key, tree_id);
 
   const auto &held_keys = GetWorkerLocalState().held_keys;
-  const auto held_key_it = held_keys.find(key);
+  const auto held_key_it = held_keys.find(tuple);
   return held_key_it == held_keys.end() || held_key_it->second.mode != InlineLock::Mode::EXCLUSIVE;
 }
 

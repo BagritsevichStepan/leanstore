@@ -117,6 +117,10 @@ auto BTree::TryLockRead(OptimisticGuard<BTreeNode> &node, std::span<u8> key, len
   }
 
   auto *held_lock = GetHeldLock(key);
+  if (held_lock->mode != InlineLock::Mode::NONE) {
+    return true;
+  }
+
   if (node->GetTupleHeader(pos).key_lock.HasConflict(held_lock->mode, false)) {
     return false;
   }
@@ -137,7 +141,7 @@ auto BTree::TryLockExclusive(ExclusiveGuard<BTreeNode> &node, leng_t pos, HeldLo
 }
 
 auto BTree::TryLockExclusiveEarly(OptimisticGuard<BTreeNode> &node, leng_t pos, HeldLock *held_lock) -> bool {
-  if (held_lock == nullptr) {
+  if (held_lock == nullptr || held_lock->mode == InlineLock::Mode::EXCLUSIVE) {
     return true;
   }
 
@@ -159,13 +163,13 @@ auto BTree::TryLockExclusiveEarly(OptimisticGuard<BTreeNode> &node, leng_t pos, 
   return is_locked;
 }
 
-auto BTree::IsLockedByOther(OptimisticGuard<BTreeNode> &node, leng_t pos) -> bool {
+auto BTree::IsLockedByOther(OptimisticGuard<BTreeNode> &node, std::span<u8> key, leng_t pos) -> bool {
   if (!NeedsLocks() || !node->GetTupleHeader(pos).key_lock.IsExclusive()) {
     return false;
   }
 
-  SharedGuard<BTreeNode> node_latched(node);
-  return TM::active_txn.InlineLockManager()->IsLockedByOther(metadata_slotid_, node_latched, pos);
+  node.ValidateOrRestart(false);
+  return TM::active_txn.InlineLockManager()->IsLockedByOther(metadata_slotid_, key);
 }
 
 void BTree::LockLeaf(pageid_t leaf_id) {
@@ -749,14 +753,6 @@ auto BTree::UpdateInPlace(std::span<u8> key, const ModifyPayloadFunc &func, Fixe
 }
 
 auto BTree::AccessRecord(OptimisticGuard<BTreeNode> &node, u64 pos, const AccessRecordFunc &fn) -> OpResult {
-  if (IsLockedByOther(node, pos)) {
-    return OpResult::ABORT_TX;
-  }
-
-  if (node->GetTupleHeader(pos).is_deleted) {
-    return OpResult::OK;
-  }
-
   const auto prefix_len = node->header.prefix_len;
   const auto key_length = node->slots[pos].key_length;
   const u32 full_key_length = static_cast<u32>(prefix_len) + key_length;
@@ -770,6 +766,14 @@ auto BTree::AccessRecord(OptimisticGuard<BTreeNode> &node, u64 pos, const Access
   std::memcpy(key, node->GetPrefix(), prefix_len);
   std::memcpy(key + prefix_len, node->GetKey(pos), key_length);
   auto key_span = std::span<u8>{key, full_key_length};
+
+  if (IsLockedByOther(node, key_span, pos)) {
+    return OpResult::ABORT_TX;
+  }
+
+  if (node->GetTupleHeader(pos).is_deleted) {
+    return OpResult::OK;
+  }
 
   // Actual scan read
   auto payload = node->GetPayload(pos);
