@@ -56,6 +56,10 @@ auto InlineLockManager::TryLockShared(HeldLock &held_lock, Leaf &leaf, leng_t po
   return leaf->GetTupleHeader(pos).key_lock.TryLockShared(held_lock.mode);
 }
 
+void InlineLockManager::SaveUndoPayload(HeldLock &held_lock, std::span<const u8> payload) {
+  held_lock.undo_payload = GetWorkerLocalState().arena.Copy(payload);
+}
+
 auto InlineLockManager::TryLockExclusive(HeldLock &held_lock, Leaf &leaf, leng_t pos) -> bool {
   held_lock.page_hint = leaf.PageID();
   held_lock.slot_hint = pos;
@@ -69,7 +73,6 @@ auto InlineLockManager::TryLockExclusive(HeldLock &held_lock, Leaf &leaf, leng_t
     return false;
   }
 
-  held_lock.undo_payload = GetWorkerLocalState().arena.Copy(leaf->GetPayload(pos));
   held_lock.has_undo = true;
   return true;
 }

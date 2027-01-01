@@ -149,6 +149,14 @@ auto BTree::TryLockExclusiveEarly(OptimisticGuard<BTreeNode> &node, leng_t pos, 
     return false;
   }
 
+  /* The latches below are only taken if the version of the page is still the same: then this copy is correct */
+  const auto payload = node->GetPayload(pos);
+  if (payload.size() > BTreeNode::MAX_RECORD_SIZE) {
+    node.ValidateOrRestart(false);
+    UnreachableCode();
+  }
+  TM::active_txn.InlineLockManager()->SaveUndoPayload(*held_lock, payload);
+
   const u64 page_state = buffer_->GetPageState(node.PageID()).StateAndVersion().load();
   const u64 readers = sync::PageState::LockState(page_state);
   const bool has_readers = readers > sync::PageState::UNLOCKED && readers <= sync::PageState::MAX_SHARED;

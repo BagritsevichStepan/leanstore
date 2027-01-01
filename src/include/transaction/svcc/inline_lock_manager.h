@@ -45,6 +45,7 @@ class InlineLockManager {
 
   auto GetHeldLock(leng_t tree_id, std::span<const u8> key) -> HeldLock &;
   auto TryLockShared(HeldLock &held_lock, Leaf &leaf, leng_t pos) -> bool;
+  void SaveUndoPayload(HeldLock &held_lock, std::span<const u8> payload);
   auto TryLockExclusive(HeldLock &held_lock, Leaf &leaf, leng_t pos) -> bool;
   auto IsLockedByOther(leng_t tree_id, std::span<const u8> key) -> bool;
 
