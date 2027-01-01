@@ -7,11 +7,16 @@
 #include "spdlog/spdlog.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 
 namespace leanstore::storage {
 
 using TM = transaction::Transaction;
+
+static auto LoadHead(const std::array<u8, 4> &head) -> u32 {
+  return __builtin_bswap32(std::bit_cast<u32>(head));
+}
 
 // -------------------------------------------------------------------------------------
 BTreeNodeHeader::BTreeNodeHeader(bool is_leaf) : is_leaf(is_leaf) {}
@@ -262,14 +267,15 @@ void BTreeNodeImpl<NodeHeader>::SearchHint(const std::array<u8, 4> &key_head, le
                                            leng_t &upper_bound) {
   if (header.count > NodeHeader::HINT_COUNT * 2) {
     leng_t dist = upper_bound / (NodeHeader::HINT_COUNT + 1);
+    const u32 search_head = LoadHead(key_head);
     leng_t lower_hint_p;
     leng_t upper_hint_p;
     for (lower_hint_p = 0; lower_hint_p < NodeHeader::HINT_COUNT; lower_hint_p++) {
-      if (std::memcmp(header.hints[lower_hint_p].data(), key_head.data(), 4) >= 0) { break; }
+      if (LoadHead(header.hints[lower_hint_p]) >= search_head) { break; }
     }
 
     for (upper_hint_p = lower_hint_p; upper_hint_p < NodeHeader::HINT_COUNT; upper_hint_p++) {
-      if (std::memcmp(header.hints[upper_hint_p].data(), key_head.data(), 4) != 0) { break; }
+      if (LoadHead(header.hints[upper_hint_p]) != search_head) { break; }
     }
 
     lower_bound = lower_hint_p * dist;
@@ -302,13 +308,15 @@ auto BTreeNodeImpl<NodeHeader>::LowerBound(std::span<const u8> search_key, bool 
   leng_t upper  = header.count;  // exclusive
   auto key_head = GetHead(key, key_length);
   SearchHint(key_head, lower, upper);
+  const u32 search_head = LoadHead(key_head);
 
   // binary search on remaining range
   while (lower < upper) {
     auto mid = ((upper - lower) / 2) + lower;
-    if (std::memcmp(key_head.data(), slots[mid].head.data(), 4) < 0) {
+    const u32 mid_head = LoadHead(slots[mid].head);
+    if (search_head < mid_head) {
       upper = mid;
-    } else if (std::memcmp(key_head.data(), slots[mid].head.data(), 4) > 0) {
+    } else if (search_head > mid_head) {
       lower = mid + 1;
     } else {
       ret = cmp.func(key, GetKey(mid), std::min(key_length, static_cast<size_t>(slots[mid].key_length)));
