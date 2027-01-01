@@ -193,24 +193,33 @@ auto BTree::IsLeafLockedByOther(pageid_t leaf_id) -> bool {
 void BTree::ReleaseLock(std::span<u8> key, HeldLock &held_lock) {
   {
     SharedGuard<BTreeNode> leaf(buffer_, held_lock.page_hint);
-    ReleaseLockInLeaf(leaf, key, held_lock);
+    if (leaf->IsKeyEqual(held_lock.slot_hint, key)) {
+      ReleaseLockInLeaf(leaf, key, held_lock.slot_hint, held_lock);
+      return;
+    }
   }
 
+  bool use_page_hint = true;
   while (held_lock.mode != InlineLock::Mode::NONE) {
     try {
-      SharedGuard<BTreeNode> leaf(FindLeafOptimistic(key));
-      ReleaseLockInLeaf(leaf, key, held_lock);
+      auto leaf = use_page_hint ? OptimisticGuard<BTreeNode>(buffer_, held_lock.page_hint) : FindLeafOptimistic(key);
+
+      bool found;
+      const leng_t pos = leaf->LowerBound(key, found, cmp_lambda_);
+      if (!found) {
+        use_page_hint = false;
+        continue;
+      }
+
+      /* Validated while latched: afterwards the destructor of the optimistic guard could throw */
+      SharedGuard<BTreeNode> leaf_latched(leaf);
+      leaf.ValidateOrRestart();
+      ReleaseLockInLeaf(leaf_latched, key, pos, held_lock);
     } catch (const sync::RestartException &) {}
   }
 }
 
-void BTree::ReleaseLockInLeaf(SharedGuard<BTreeNode> &leaf, std::span<u8> key, HeldLock &held_lock) {
-  bool found = leaf->IsKeyEqual(held_lock.slot_hint, key);
-  const leng_t pos = found ? held_lock.slot_hint : leaf->LowerBound(key, found, cmp_lambda_);
-  if (!found) {
-    return;
-  }
-
+void BTree::ReleaseLockInLeaf(SharedGuard<BTreeNode> &leaf, std::span<u8> key, leng_t pos, HeldLock &held_lock) {
   auto &tuple_header = leaf->GetTupleHeader(pos);
   if (!tuple_header.is_deleted) {
     tuple_header.key_lock.Unlock(held_lock.mode);

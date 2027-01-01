@@ -72,7 +72,7 @@ class BTree : public KVInterface {
   auto IsLockedByOther(sync::OptimisticGuard<BTreeNode> &node, std::span<u8> key, leng_t pos) -> bool;
   void LockLeaf(pageid_t leaf_id);
   auto IsLeafLockedByOther(pageid_t leaf_id) -> bool;
-  void ReleaseLockInLeaf(sync::SharedGuard<BTreeNode> &leaf, std::span<u8> key,
+  void ReleaseLockInLeaf(sync::SharedGuard<BTreeNode> &leaf, std::span<u8> key, leng_t pos,
                          transaction::svcc::HeldLock &held_lock);
 
   /* Split/Merge utilities */
