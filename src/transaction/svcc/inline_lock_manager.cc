@@ -144,7 +144,7 @@ void InlineLockManager::UndoWrites() {
       tree.EraseRecord(key_bytes);
       held_lock.mode = InlineLock::Mode::NONE;
     } else {
-      [[maybe_unused]] const auto result = tree.Upsert(key_bytes, held_lock.undo_payload);
+      [[maybe_unused]] const auto result = tree.Upsert(key_bytes, held_lock.undo_payload, true);
       Ensure(result == OpResult::OK);
     }
   }
