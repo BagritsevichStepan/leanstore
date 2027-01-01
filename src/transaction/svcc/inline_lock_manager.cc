@@ -69,7 +69,14 @@ auto InlineLockManager::TryLockExclusive(HeldLock &held_lock, Leaf &leaf, leng_t
   }
 
   /* The key is locked first: a scan that locks the leaf after the check below sees the lock of the key */
-  if (!leaf->GetTupleHeader(pos).key_lock.TryLockExclusive(held_lock.mode) || IsLeafLockedByOther(leaf.PageID())) {
+  auto &key_lock = leaf->GetTupleHeader(pos).key_lock;
+  const auto previous_mode = held_lock.mode;
+  if (!key_lock.TryLockExclusive(held_lock.mode)) {
+    return false;
+  }
+
+  if (IsLeafLockedByOther(leaf.PageID())) {
+    key_lock.Downgrade(held_lock.mode, previous_mode);
     return false;
   }
 
@@ -131,7 +138,7 @@ void InlineLockManager::UndoWrites() {
   ReleaseLeavesAndAbsentKeys();
 
   for (auto &[key, held_lock] : GetWorkerLocalState().held_keys) {
-    if (!held_lock.has_undo) {
+    if (held_lock.mode == InlineLock::Mode::NONE) {
       continue;
     }
 
@@ -141,9 +148,10 @@ void InlineLockManager::UndoWrites() {
     if (held_lock.is_inserted) {
       tree.EraseRecord(key_bytes);
       held_lock.mode = InlineLock::Mode::NONE;
+    } else if (held_lock.has_undo) {
+      tree.RestoreRecord(key_bytes, held_lock);
     } else {
-      [[maybe_unused]] const auto result = tree.Upsert(key_bytes, held_lock.undo_payload, true);
-      Ensure(result == OpResult::OK);
+      tree.ReleaseLock(key_bytes, held_lock);
     }
   }
 }

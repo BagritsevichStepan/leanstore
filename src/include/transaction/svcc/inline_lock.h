@@ -12,6 +12,7 @@ class InlineLock {
 
   auto TryLockShared(Mode &held) -> bool;
   auto TryLockExclusive(Mode &held) -> bool;
+  void Downgrade(Mode &held, Mode previous);
   void Unlock(Mode &held);
 
   auto IsExclusive() const -> bool;
@@ -55,6 +56,11 @@ inline auto InlineLock::TryLockExclusive(Mode &held) -> bool {
 
   held = Mode::EXCLUSIVE;
   return true;
+}
+
+inline void InlineLock::Downgrade(Mode &held, Mode previous) {
+  std::atomic_ref<u8>(state_).store(previous == Mode::SHARED ? 1 : 0);
+  held = previous;
 }
 
 inline void InlineLock::Unlock(Mode &held) {
