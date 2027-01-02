@@ -660,18 +660,27 @@ auto BTree::Remove(std::span<u8> key) -> OpResult {
         return TryLockRead(node, key, slot_id, found, held_lock) ? OpResult::NOT_FOUND : OpResult::ABORT_TX;
       }
 
-      if (!TryLockExclusiveEarly(node, slot_id, held_lock)) {
+      if (node->GetTupleHeader(slot_id).key_lock.HasConflict(held_lock->mode, true)) {
         return OpResult::ABORT_TX;
       }
 
-      ExclusiveGuard<BTreeNode> node_locked(std::move(node));
+      /* Only marks the record, the commit removes it: the records of the page don't move */
+      SharedGuard<BTreeNode> node_latched(node);
+      node.ValidateOrRestart();
 
-      if (!TryLockExclusive(node_locked, slot_id, held_lock)) {
-        return OpResult::ABORT_TX;
+      auto *lock_manager = TM::active_txn.InlineLockManager();
+
+      const bool has_undo = held_lock->has_undo;
+      const bool is_locked = lock_manager->TryLockExclusive(*held_lock, node_latched, slot_id);
+      if (is_locked) {
+        if (!has_undo) {
+          lock_manager->SaveUndoPayload(*held_lock, node_latched->GetPayload(slot_id));
+        }
+        std::atomic_ref<bool>(node_latched->GetTupleHeader(slot_id).is_deleted).store(true);
       }
 
-      node_locked->GetTupleHeader(slot_id).is_deleted = true;
-      return OpResult::OK;
+      buffer_->MarkModified(node_latched.PageID());
+      return is_locked ? OpResult::OK : OpResult::ABORT_TX;
     } catch (const sync::RestartException &) {}
   }
 }
