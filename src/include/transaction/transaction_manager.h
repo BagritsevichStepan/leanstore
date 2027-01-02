@@ -11,10 +11,15 @@
 
 namespace leanstore::transaction {
 
+/* Takes a whole cache line: every transaction writes it, its neighbours would be slow to read */
+struct alignas(64) GlobalClock : public std::atomic<timestamp_t> {
+  using std::atomic<timestamp_t>::atomic;
+};
+
 class TransactionManager {
  public:
   static thread_local timestamp_t previous_completed_time;
-  inline static std::atomic<timestamp_t> global_clock = 1;  // Valid timestamp always >= 1
+  inline static GlobalClock global_clock{1};  // Valid timestamp always >= 1
 
   TransactionManager(buffer::BufferManager *buffer_manager, recovery::LogManager *log_manager);
 
