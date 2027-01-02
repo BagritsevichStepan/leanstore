@@ -17,7 +17,7 @@ class PageStateMode {
   static constexpr u64 EVICTED    = 255;
 };
 
-class PageState : public HybridLatchImpl<PageStateMode> {
+class alignas(64) PageState : public HybridLatchImpl<PageStateMode> {
  public:
   PageState()                       = default;
   ~PageState()                      = default;
