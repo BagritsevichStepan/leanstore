@@ -204,10 +204,8 @@ auto BufferManager::RetrieveLocalRing() -> struct io_uring & {
 
 // ------------------------------------------------------------------------------------------------------
 
-/* Neighbouring pages get different cache lines: latching a hot leaf must not slow down readers of the metadata page */
 auto BufferManager::GetPageState(pageid_t page_id) -> sync::PageState & {
-  const pageid_t slot = (page_id & ~63UL) | ((page_id & 7) << 3) | ((page_id >> 3) & 7);
-  return page_state_[slot];
+  return page_state_[page_id];
 }
 
 void BufferManager::ValidatePID(pageid_t pid) {

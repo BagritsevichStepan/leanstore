@@ -6,6 +6,7 @@
 #include "benchmark/ycsb/config.h"
 #include "benchmark/ycsb/schema.h"
 #include "common/rand.h"
+#include "common/utils.h"
 
 #include "share_headers/config.h"
 #include "share_headers/db_types.h"
@@ -180,7 +181,9 @@ struct YCSBWorkload : public YCSBWorkloadInterface {
     std::vector<std::pair<UInteger, bool>> operations;
     operations.reserve(FLAGS_ycsb_ops_per_txn);
     for (auto op = 0U; op < FLAGS_ycsb_ops_per_txn; op++) {
-      const auto access_key = static_cast<UInteger>(zipf_generator.Rand());
+      const auto rank = zipf_generator.Rand();
+      const auto access_key =
+        static_cast<UInteger>(FLAGS_ycsb_zipf_theta > 0 ? leanstore::HashFn(rank) % record_count + 1 : rank);
       operations.emplace_back(access_key, UniformRand(1, 100) <= read_ratio);
     }
 
