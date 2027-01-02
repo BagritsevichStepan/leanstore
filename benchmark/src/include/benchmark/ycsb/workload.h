@@ -120,6 +120,12 @@ struct YCSBWorkloadNoBlobRep : public YCSBWorkloadInterface {
 
 template <template <typename> class AdapterType, class YCSBRelation>
 struct YCSBWorkload : public YCSBWorkloadInterface {
+  struct Operation {
+    YCSBKey key;
+    bool is_read;
+    UInteger scan_count;
+  };
+
   // Run-time
   AdapterType<YCSBRelation> relation;
   ZipfGenerator zipf_generator;
@@ -148,18 +154,24 @@ struct YCSBWorkload : public YCSBWorkloadInterface {
     } else {
       FLAGS_ycsb_max_payload_size = FLAGS_ycsb_payload_size;
     }
+    Ensure(!FLAGS_ycsb_workload_e || (FLAGS_ycsb_scan_count > 0 && !enable_blob_rep));
     assert((0 <= zipf_theta) && (zipf_theta <= 1));
     assert(read_ratio <= 100);
   }
 
   auto CountEntries() -> uint64_t override { return relation.Count(); }
 
+  /// YCSB-E leaves gaps between the loaded keys, the new records are inserted there
+  static auto LoadedKey(UInteger key) -> YCSBKey {
+    return FLAGS_ycsb_workload_e ? static_cast<YCSBKey>(key) << 32 : key;
+  }
+
   void LoadInitialData(UInteger w_id, const tbb::blocked_range<Integer> &range) override {
     auto payload = payloads[w_id].get();
 
     for (auto key = range.begin(); key < range.end(); key++) {
       // Generate key-value
-      auto r_key      = YCSBKey{static_cast<UInteger>(key)};
+      auto r_key      = LoadedKey(static_cast<UInteger>(key));
       auto payload_sz = YCSBWorkloadInterface::PayloadSize();
       RandomGenerator::GetRandRepetitiveString(payload, 128UL, payload_sz);
 
@@ -178,18 +190,51 @@ struct YCSBWorkload : public YCSBWorkloadInterface {
   }
 
   void ExecuteTransaction(UInteger w_id) override {
-    std::vector<std::pair<UInteger, bool>> operations;
+    std::vector<Operation> operations;
     operations.reserve(FLAGS_ycsb_ops_per_txn);
     for (auto op = 0U; op < FLAGS_ycsb_ops_per_txn; op++) {
       const auto rank = zipf_generator.Rand();
       const auto access_key =
         static_cast<UInteger>(FLAGS_ycsb_zipf_theta > 0 ? leanstore::HashFn(rank) % record_count + 1 : rank);
-      operations.emplace_back(access_key, UniformRand(1, 100) <= read_ratio);
+      Operation operation{LoadedKey(access_key), UniformRand(1, 100) <= read_ratio, FLAGS_ycsb_scan_count};
+      if (FLAGS_ycsb_workload_e) {
+        operation.scan_count = UniformRand(1, FLAGS_ycsb_scan_count);
+        if (!operation.is_read) {
+          operation.key += RandomGenerator::GetRandU64(1, 1ULL << 32);
+        }
+      }
+      operations.push_back(operation);
     }
 
-    for (const auto &[access_key, is_read_txn] : operations) {
-      ExecuteOperation(w_id, access_key, is_read_txn);
+    for (const auto &operation : operations) {
+      if (FLAGS_ycsb_workload_e) {
+        ExecuteScanOrInsert(w_id, operation);
+      } else {
+        ExecuteOperation(w_id, operation.key, operation.is_read);
+      }
     }
+  }
+
+  void ExecuteScanOrInsert(UInteger w_id, const Operation &operation) {
+    auto payload = payloads[w_id].get();
+
+    if (!operation.is_read) {
+      RandomGenerator::GetRandRepetitiveString(payload, 128UL, YCSBWorkloadInterface::PayloadSize());
+      relation.Insert({operation.key}, *reinterpret_cast<YCSBRelation *>(payload));
+      return;
+    }
+
+    // A restarted scan starts from the first record again: only records after the last one are counted
+    UInteger scanned = 0;
+    YCSBKey last_key = 0;
+    relation.Scan({operation.key}, [&](const auto &key, const YCSBRelation &rec) {
+      std::memcpy(payload, const_cast<YCSBRelation &>(rec).payload.Data(), FLAGS_ycsb_max_payload_size);
+      if (key.my_key > last_key) {
+        last_key = key.my_key;
+        scanned++;
+      }
+      return scanned < operation.scan_count;
+    });
   }
 
   void ExecuteOperation(UInteger w_id, UInteger access_key, bool is_read_txn) {
@@ -198,9 +243,17 @@ struct YCSBWorkload : public YCSBWorkloadInterface {
     // Transaction without Blob rep
     if (!enable_blob_rep) {
       if (is_read_txn) {
-        relation.LookUp({access_key}, [&](const YCSBRelation &rec) {
-          std::memcpy(payload, const_cast<YCSBRelation &>(rec).payload.Data(), FLAGS_ycsb_max_payload_size);
-        });
+        if (FLAGS_ycsb_scan_count == 0) {
+          relation.LookUp({access_key}, [&](const YCSBRelation &rec) {
+            std::memcpy(payload, const_cast<YCSBRelation &>(rec).payload.Data(), FLAGS_ycsb_max_payload_size);
+          });
+        } else {
+          const YCSBKey last_key = access_key + FLAGS_ycsb_scan_count - 1;
+          relation.Scan({access_key}, [&](const auto &key, const YCSBRelation &rec) {
+            std::memcpy(payload, const_cast<YCSBRelation &>(rec).payload.Data(), FLAGS_ycsb_max_payload_size);
+            return key.my_key < last_key;
+          });
+        }
       } else {
         auto payload_sz = YCSBWorkloadInterface::PayloadSize();
         RandomGenerator::GetRandRepetitiveString(payload, 128UL, payload_sz);
