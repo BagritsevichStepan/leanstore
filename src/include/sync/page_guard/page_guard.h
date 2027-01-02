@@ -1,5 +1,6 @@
 #pragma once
 
+#include "buffer/buffer_manager.h"
 #include "common/exceptions.h"
 #include "storage/btree/node.h"
 #include "storage/btree/wal.h"
@@ -14,16 +15,14 @@
 
 using TM = leanstore::transaction::Transaction;
 
-namespace leanstore::buffer {
-class BufferManager;
-}
-
 namespace leanstore::sync {
 
 template <class PageClass>
 class SharedGuard;
 template <class PageClass>
 class ExclusiveGuard;
+
+[[noreturn, gnu::cold, gnu::noinline]] void ThrowMovedPageGuard();
 
 template <class PageClass>
 class PageGuard {
@@ -136,5 +135,20 @@ class DeferLog {
   u8 buffer_[MAX_LOG_SIZE];
   bool has_constructed_ = false;
 };
+
+// Implementation
+
+template <class PageClass>
+inline auto PageGuard<PageClass>::operator->() -> PageClass * {
+  return Ptr();
+}
+
+template <class PageClass>
+inline auto PageGuard<PageClass>::Ptr() -> PageClass * {
+  if (mode_ == GuardMode::MOVED) {
+    ThrowMovedPageGuard();
+  }
+  return reinterpret_cast<PageClass *>(buffer_->ToPtr(page_id_));
+}
 
 }  // namespace leanstore::sync

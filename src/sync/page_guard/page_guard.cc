@@ -1,5 +1,4 @@
 #include "sync/page_guard/page_guard.h"
-#include "buffer/buffer_manager.h"
 #include "leanstore/leanstore.h"
 #include "storage/btree/node.h"
 #include "storage/page.h"
@@ -10,24 +9,16 @@
 
 namespace leanstore::sync {
 
+void ThrowMovedPageGuard() {
+  throw leanstore::ex::GenericException("Can't access MOVED PageGuard");
+}
+
 template <class PageClass>
 PageGuard<PageClass>::PageGuard() : PageGuard<PageClass>(nullptr, 0, GuardMode::MOVED) {}
 
 template <class PageClass>
 PageGuard<PageClass>::PageGuard(buffer::BufferManager *bm, pageid_t pid, GuardMode mode)
     : buffer_(bm), page_id_(pid), mode_(mode) {}
-
-template <class PageClass>
-auto PageGuard<PageClass>::operator->() -> PageClass * {
-  if (mode_ == GuardMode::MOVED) { throw leanstore::ex::GenericException("Can't access MOVED PageGuard"); }
-  return reinterpret_cast<PageClass *>(buffer_->ToPtr(page_id_));
-}
-
-template <class PageClass>
-auto PageGuard<PageClass>::Ptr() -> PageClass * {
-  if (mode_ == GuardMode::MOVED) { throw leanstore::ex::GenericException("Can't access MOVED PageGuard"); }
-  return reinterpret_cast<PageClass *>(buffer_->ToPtr(page_id_));
-}
 
 template <class PageClass>
 auto PageGuard<PageClass>::Mode() -> GuardMode {
